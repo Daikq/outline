@@ -141,7 +141,7 @@
     "https-proxy-agent": "^7.0.6",
     "i18next": "^22.5.1",
     "i18next-fs-backend": "^2.6.4",
-    "i18next-http-backend": "^3.0.5",
+    "i18next-http-backend": "^2.7.3",
     "invariant": "^2.2.4",
     "ioredis": "^5.10.1",
     "ipaddr.js": "^2.3.0",
@@ -169,6 +169,7 @@
     "markdown-it": "^14.1.1",
     "markdown-it-container": "^3.0.0",
     "markdown-it-emoji": "^3.0.0",
+    "meilisearch": "^0.35.0",
     "mermaid": "11.13.0",
     "mime-types": "^3.0.2",
     "mobx": "^4.15.7",
@@ -415,6 +416,6 @@
     "lodash-es@npm:^4.17.21": "^4.18.1",
     "lodash-es@npm:^4.17.23": "^4.18.1"
   },
-  "version": "1.7.0",
+  "version": "1.6.1",
   "packageManager": "yarn@4.11.0"
 }

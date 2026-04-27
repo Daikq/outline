@@ -21,6 +21,7 @@ export default class SearchIndexProcessor extends BaseProcessor {
   static applicableEvents: Event["name"][] = [
     "documents.publish",
     "documents.update.delayed",
+    "documents.update.debounced",
     "documents.archive",
     "documents.unarchive",
     "documents.delete",
@@ -48,6 +49,7 @@ export default class SearchIndexProcessor extends BaseProcessor {
     switch (event.name) {
       case "documents.publish":
       case "documents.update.delayed":
+      case "documents.update.debounced":
       case "documents.unarchive": {
         const document = await Document.findByPk(
           (event as DocumentEvent).documentId
