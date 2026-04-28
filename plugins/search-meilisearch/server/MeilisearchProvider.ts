@@ -23,6 +23,24 @@ export default class MeilisearchProvider extends BaseSearchProvider {
   private initialization: Promise<void>;
 
   /**
+   * Normalize plaintext content for better technical-token search (e.g. `foo.bar`, `foo_bar`).
+   *
+   * We keep the original `text` field intact, but index a secondary `textNormalized` field
+   * where common separator characters are replaced with spaces. This improves `matchingStrategy: "all"`
+   * behavior for queries like `beaver_datanode AND OOM` when the content contains `beaver_datanode.flags`.
+   *
+   * @param text - document plaintext.
+   * @returns normalized plaintext suitable for full-text search.
+   */
+  private static normalizeTextForSearch(text: string): string {
+    return text
+      .replace(/[._]/g, " ")
+      .replace(/[，。！？!?…'"“”‘’\n\r\t]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  /**
    * Comma-separated list of non-separator tokens to configure for Meilisearch.
    * Example: `{,},#,.,_`
    */
@@ -306,7 +324,7 @@ export default class MeilisearchProvider extends BaseSearchProvider {
       filter,
       sort,
       matchingStrategy: "all" as const,
-      attributesToSearchOn: ["title", "text"],
+      attributesToSearchOn: ["title", "textNormalized", "text"],
       attributesToCrop: ["text"],
       cropLength,
       attributesToHighlight: ["text", "title"],
@@ -637,7 +655,7 @@ export default class MeilisearchProvider extends BaseSearchProvider {
         const updateDocumentsSettings = await this.client
           .index(this.documentsIndex)
           .updateSettings({
-            searchableAttributes: ["title", "text"],
+            searchableAttributes: ["title", "textNormalized", "text"],
             displayedAttributes: ["id", "title", "teamId", "collectionId"],
             ...(MeilisearchProvider.nonSeparatorTokens
               ? { nonSeparatorTokens: MeilisearchProvider.nonSeparatorTokens }
@@ -885,12 +903,14 @@ export default class MeilisearchProvider extends BaseSearchProvider {
     try {
       if (item instanceof Document) {
         const doc = item as Document;
+        const plainText = DocumentHelper.toPlainText(doc);
         await this.client.index(this.documentsIndex).updateDocuments(
           [
             {
               id: doc.id,
               title: doc.title,
-              text: DocumentHelper.toPlainText(doc),
+              text: plainText,
+              textNormalized: MeilisearchProvider.normalizeTextForSearch(plainText),
               teamId: doc.teamId,
               collectionId: doc.collectionId,
               createdById: doc.createdById,
