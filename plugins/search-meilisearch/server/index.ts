@@ -18,13 +18,16 @@ if (
   process.env.SEARCH_PROVIDER === "meilisearch" &&
   process.env.MEILISEARCH_REINDEX_ON_STARTUP === "true"
 ) {
-  void reindexMeilisearch(provider).catch((err) => {
-    Logger.error(
-      "Meilisearch reindex on startup failed",
-      err instanceof Error ? err : new Error(String(err)),
-      {
-        pluginId: "search-meilisearch",
-      }
-    );
-  });
+  void provider
+    .waitUntilReady()
+    .then(() => reindexMeilisearch(provider))
+    .catch((err) => {
+      Logger.error(
+        "Meilisearch reindex on startup failed",
+        err instanceof Error ? err : new Error(String(err)),
+        {
+          pluginId: "search-meilisearch",
+        }
+      );
+    });
 }

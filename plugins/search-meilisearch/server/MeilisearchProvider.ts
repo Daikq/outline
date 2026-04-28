@@ -20,6 +20,7 @@ export default class MeilisearchProvider extends BaseSearchProvider {
   private client: MeiliSearch;
   private documentsIndex: string = "documents";
   private collectionsIndex: string = "collections";
+  private initialization: Promise<void>;
 
   /**
    * Comma-separated list of non-separator tokens to configure for Meilisearch.
@@ -33,7 +34,7 @@ export default class MeilisearchProvider extends BaseSearchProvider {
 
     const tokens = raw
       .split(",")
-      .map((t) => t.trim())
+      .map((t: string) => t.trim())
       .filter(Boolean);
 
     return tokens.length ? tokens : undefined;
@@ -554,7 +555,16 @@ export default class MeilisearchProvider extends BaseSearchProvider {
     const apiKey = process.env.MEILISEARCH_API_KEY || "";
 
     this.client = new MeiliSearch({ host, apiKey });
-    this.initializeIndexes();
+    this.initialization = this.initializeIndexes();
+  }
+
+  /**
+   * Wait until Meilisearch indexes have been created and configured.
+   *
+   * @returns a promise that resolves once indexes are ready.
+   */
+  public async waitUntilReady(): Promise<void> {
+    await this.initialization;
   }
 
   private async initializeIndexes(): Promise<void> {
@@ -595,46 +605,80 @@ export default class MeilisearchProvider extends BaseSearchProvider {
         .catch(() => undefined);
       await waitFor(createCollections?.taskUid);
 
-      // Create or update documents index
-      const updateDocumentsSettings = await this.client
+      // Always configure filterable attributes first. If the subsequent settings update
+      // fails due to version-specific tokenizer options, Outline searches will still work.
+      const updateDocumentsFilterable = await this.client
         .index(this.documentsIndex)
         .updateSettings({
-          searchableAttributes: ["title", "text"],
-          displayedAttributes: ["id", "title", "teamId", "collectionId"],
-          ...(MeilisearchProvider.nonSeparatorTokens
-            ? { nonSeparatorTokens: MeilisearchProvider.nonSeparatorTokens }
-            : {}),
           filterableAttributes: [
             "teamId",
+            "deletedAt",
             "collectionId",
             "createdById",
             "publishedAt",
             "archivedAt",
-            "deletedAt",
           ],
+          // Apply with filterables so sort works even if the later settings block
+          // fails (e.g. unsupported nonSeparatorTokens on some Meilisearch builds).
           sortableAttributes: ["updatedAt", "createdAt", "title"],
-        })
-        .catch((err) => {
-          throw err;
         });
-      await waitFor(updateDocumentsSettings?.taskUid);
+      await waitFor(updateDocumentsFilterable?.taskUid);
 
-      // Create or update collections index
-      const updateCollectionsSettings = await this.client
+      const updateCollectionsFilterable = await this.client
         .index(this.collectionsIndex)
         .updateSettings({
-          searchableAttributes: ["name", "description"],
-          displayedAttributes: ["id", "name", "teamId"],
-          ...(MeilisearchProvider.nonSeparatorTokens
-            ? { nonSeparatorTokens: MeilisearchProvider.nonSeparatorTokens }
-            : {}),
           filterableAttributes: ["teamId"],
           sortableAttributes: ["name", "createdAt"],
-        })
-        .catch((err) => {
-          throw err;
         });
-      await waitFor(updateCollectionsSettings?.taskUid);
+      await waitFor(updateCollectionsFilterable?.taskUid);
+
+      // Create or update documents index (best-effort: if it fails, keep filterableAttributes).
+      try {
+        const updateDocumentsSettings = await this.client
+          .index(this.documentsIndex)
+          .updateSettings({
+            searchableAttributes: ["title", "text"],
+            displayedAttributes: ["id", "title", "teamId", "collectionId"],
+            ...(MeilisearchProvider.nonSeparatorTokens
+              ? { nonSeparatorTokens: MeilisearchProvider.nonSeparatorTokens }
+              : {}),
+          });
+        await waitFor(updateDocumentsSettings?.taskUid);
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        Logger.warn(
+          "Meilisearch documents index settings update failed, continuing with filterableAttributes only",
+          {
+            pluginId: "search-meilisearch",
+            error: error.message,
+            stack: error.stack,
+          }
+        );
+      }
+
+      // Create or update collections index (best-effort).
+      try {
+        const updateCollectionsSettings = await this.client
+          .index(this.collectionsIndex)
+          .updateSettings({
+            searchableAttributes: ["name", "description"],
+            displayedAttributes: ["id", "name", "teamId"],
+            ...(MeilisearchProvider.nonSeparatorTokens
+              ? { nonSeparatorTokens: MeilisearchProvider.nonSeparatorTokens }
+              : {}),
+          });
+        await waitFor(updateCollectionsSettings?.taskUid);
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        Logger.warn(
+          "Meilisearch collections index settings update failed, continuing with filterableAttributes only",
+          {
+            pluginId: "search-meilisearch",
+            error: error.message,
+            stack: error.stack,
+          }
+        );
+      }
 
       Logger.debug("plugins", "Meilisearch indexes initialized successfully", {
         pluginId: "search-meilisearch",

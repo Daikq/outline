@@ -10,11 +10,14 @@ RUN apt-get update && apt-get install -y cmake
 ENV NODE_OPTIONS="--max-old-space-size=24000"
 
 RUN corepack enable
-RUN yarn install --immutable --mode=skip-build --network-timeout 1000000 && \
+RUN corepack prepare yarn@4.11.0 --activate
+RUN yarn install --mode=skip-build --network-timeout 1000000 && \
   yarn cache clean
 
 COPY . .
 ARG CDN_URL
+RUN yarn install --mode=skip-build --network-timeout 1000000 && \
+  yarn cache clean
 RUN yarn build
 
 RUN yarn workspaces focus --production && \
