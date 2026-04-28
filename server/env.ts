@@ -804,6 +804,17 @@ export class Environment {
     this.toOptionalString(environment.SEARCH_PROVIDER) ?? "postgres";
 
   /**
+   * Optional second search provider id (same values as plugins, e.g. "postgres").
+   * When set and different from `SEARCH_PROVIDER`, searches use the
+   * primary provider first and retry on failure with this provider; indexing
+   * runs against both where applicable.
+   */
+  @IsOptional()
+  public SEARCH_PROVIDER_FALLBACK = this.toOptionalString(
+    environment.SEARCH_PROVIDER_FALLBACK
+  );
+
+  /**
    * The product name
    */
   @Public

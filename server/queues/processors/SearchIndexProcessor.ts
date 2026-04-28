@@ -9,6 +9,7 @@ import type {
   CommentUpdateEvent,
   Event,
 } from "@server/types";
+import env from "@server/env";
 import SearchProviderManager from "@server/utils/SearchProviderManager";
 
 /**
@@ -35,16 +36,41 @@ export default class SearchIndexProcessor extends BaseProcessor {
     "comments.delete",
   ];
 
+  /**
+   * Returns true when queue-driven indexing is unnecessary: same contract as the
+   * legacy `process.env.SEARCH_PROVIDER === "postgres"` guard, extended so that a
+   * non-Postgres `SEARCH_PROVIDER_FALLBACK` still receives index events.
+   *
+   * @returns whether to skip the search index processor entirely.
+   */
+  public static shouldSkipExternalIndexing(): boolean {
+    if (process.env.SEARCH_PROVIDER !== "postgres") {
+      return false;
+    }
+
+    const fallback =
+      process.env.SEARCH_PROVIDER_FALLBACK ?? env.SEARCH_PROVIDER_FALLBACK;
+    const fallbackNeedsQueue = Boolean(
+      fallback && fallback.trim().length > 0 && fallback !== "postgres"
+    );
+    if (fallbackNeedsQueue) {
+      return false;
+    }
+
+    return true;
+  }
+
   async perform(
     event: DocumentEvent | DocumentMovedEvent | CollectionEvent | CommentEvent
   ): Promise<void> {
-    const provider = SearchProviderManager.getProvider();
-
-    // When using the built-in Postgres search provider, tsvector triggers
-    // handle indexing directly and the provider methods are effectively no-ops for now.
-    if (process.env.SEARCH_PROVIDER === "postgres") {
+    // When every configured provider relies on Postgres tsvector triggers only,
+    // skip this processor. If a fallback external index is configured, keep
+    // running so that provider receives index/remove events.
+    if (SearchIndexProcessor.shouldSkipExternalIndexing()) {
       return;
     }
+
+    const provider = SearchProviderManager.getProvider();
 
     switch (event.name) {
       case "documents.publish":
