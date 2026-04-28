@@ -140,15 +140,15 @@ function removeStopWords(query: string): string {
  * This mirrors the Postgres search provider behavior so different search backends
  * can present consistent snippets to the client.
  *
- * @param document - the document to extract plaintext from.
+ * @param document - the document to extract plaintext from, if loaded.
  * @param query - the raw user query string.
- * @returns a snippet string containing `<b>` highlights, or undefined when no query is provided.
+ * @returns a snippet string containing `<b>` highlights, or undefined when no query or document is provided.
  */
 export function buildSearchResultContext(
-  document: Document,
+  document: Document | null | undefined,
   query?: string
 ): string | undefined {
-  if (!query) {
+  if (!query || !document) {
     return undefined;
   }
 
@@ -159,18 +159,20 @@ export function buildSearchResultContext(
 
   // Regex to highlight quoted queries as ts_headline will not do this by default due to stemming.
   const fullMatchRegex = new RegExp(escapeRegExp(query), "i");
-  const highlightRegex = new RegExp(
-    [
-      fullMatchRegex.source,
-      ...(quotedQueries.length
-        ? quotedQueries.map((match) => escapeRegExp(match[1]))
-        : removeStopWords(query)
-            .trim()
-            .split(" ")
-            .map((match) => `\\b${escapeRegExp(match)}\\b`)),
-    ].join("|"),
-    "gi"
+  const wordBoundaryPatterns = removeStopWords(query)
+    .trim()
+    .split(/\s+/)
+    .filter((word) => word.length > 0)
+    .map((word) => `\\b${escapeRegExp(word)}\\b`);
+  const secondaryPatterns = quotedQueries.length
+    ? quotedQueries
+        .map((match) => escapeRegExp(match[1]))
+        .filter((pattern) => pattern.length > 0)
+    : wordBoundaryPatterns;
+  const highlightSources = [fullMatchRegex.source, ...secondaryPatterns].filter(
+    (source) => source.length > 0
   );
+  const highlightRegex = new RegExp(highlightSources.join("|"), "gi");
 
   // Reset regex lastIndex to avoid state issues with global regex
   BREAK_CHARS_REGEX.lastIndex = 0;
