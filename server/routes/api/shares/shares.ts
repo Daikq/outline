@@ -1,5 +1,5 @@
 import Router from "koa-router";
-import isUndefined from "lodash/isUndefined";
+import { isUndefined } from "es-toolkit/compat";
 import type { FindOptions, WhereAttributeHash, WhereOptions } from "sequelize";
 import { Op } from "sequelize";
 import { subMinutes } from "date-fns";
@@ -80,27 +80,26 @@ router.post(
 
       const team = teamFromCtx?.id === share.teamId ? teamFromCtx : share.team;
 
-      const [serializedCollection, serializedDocument, serializedTeam] =
-        await Promise.all([
-          collection
-            ? await presentCollection(ctx, collection, {
-                isPublic: cannot(user, "read", collection),
-                shareId: share.id,
-                includeUpdatedAt: share.showLastUpdated,
-              })
-            : null,
-          document
-            ? await presentDocument(ctx, document, {
-                isPublic: cannot(user, "read", document),
-                shareId: share.id,
-                includeUpdatedAt: share.showLastUpdated,
-              })
-            : null,
-          presentPublicTeam(
-            team,
-            !!team.getPreference(TeamPreference.PublicBranding)
-          ),
-        ]);
+      const [serializedCollection, serializedDocument] = await Promise.all([
+        collection
+          ? presentCollection(ctx, collection, {
+              isPublic: cannot(user, "read", collection),
+              shareId: share.id,
+              includeUpdatedAt: share.showLastUpdated,
+            })
+          : Promise.resolve(null),
+        document
+          ? presentDocument(ctx, document, {
+              isPublic: cannot(user, "read", document),
+              shareId: share.id,
+              includeUpdatedAt: share.showLastUpdated,
+            })
+          : Promise.resolve(null),
+      ]);
+      const serializedTeam = presentPublicTeam(
+        team,
+        !!team.getPreference(TeamPreference.PublicBranding)
+      );
 
       ctx.body = {
         data: {
@@ -251,6 +250,7 @@ router.post(
 
 router.post(
   "shares.create",
+  rateLimiter(RateLimiterStrategy.TwentyFivePerMinute),
   auth(),
   validate(T.SharesCreateSchema),
   transaction(),
@@ -540,7 +540,7 @@ router.post(
     const confirmUrl = ShareSubscriptionHelper.confirmUrl(subscription);
     const usePublicBranding =
       share.team?.getPreference(TeamPreference.PublicBranding) ?? false;
-    new ShareSubscriptionConfirmEmail({
+    await new ShareSubscriptionConfirmEmail({
       to: email,
       documentTitle: document?.titleWithDefault ?? "",
       confirmUrl,

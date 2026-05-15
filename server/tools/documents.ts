@@ -7,7 +7,7 @@ import documentUpdater from "@server/commands/documentUpdater";
 import { Op } from "sequelize";
 import { Collection, Document } from "@server/models";
 import { sequelize } from "@server/storage/database";
-import { authorize } from "@server/policies";
+import { authorize, can } from "@server/policies";
 import { presentDocument, presentNavigationNode } from "@server/presenters";
 import AuthenticationHelper from "@shared/helpers/AuthenticationHelper";
 import { UrlHelper } from "@shared/utils/UrlHelper";
@@ -17,12 +17,13 @@ import {
   buildAPIContext,
   buildSiblingIndexMap,
   getActorFromContext,
+  getBreadcrumbsForDocuments,
+  getDocumentBreadcrumb,
+  optionalString,
   pathToUrl,
   withTracing,
 } from "./util";
 import { TextEditMode } from "@shared/types";
-import { CacheHelper } from "@server/utils/CacheHelper";
-import { RedisPrefixHelper } from "@server/utils/RedisPrefixHelper";
 import SearchProviderManager from "@server/utils/SearchProviderManager";
 
 /**
@@ -45,16 +46,12 @@ export function documentTools(server: McpServer, scopes: string[]) {
           readOnlyHint: true,
         },
         inputSchema: {
-          query: z
-            .string()
-            .optional()
-            .describe(
-              "A search query to find documents by content or title. When omitted, returns recent documents."
-            ),
-          collectionId: z
-            .string()
-            .optional()
-            .describe("An optional collection ID to filter documents by."),
+          query: optionalString().describe(
+            "A search query to find documents by content or title. When omitted, returns recent documents."
+          ),
+          collectionId: optionalString().describe(
+            "A collection ID to filter documents by."
+          ),
           offset: z.coerce
             .number()
             .int()
@@ -104,6 +101,9 @@ export function documentTools(server: McpServer, scopes: string[]) {
                 exactMatch = await Document.findByPk(query, {
                   userId: user.id,
                 });
+                if (exactMatch && !can(user, "read", exactMatch)) {
+                  exactMatch = null;
+                }
                 if (
                   exactMatch &&
                   collectionId &&
@@ -120,26 +120,37 @@ export function documentTools(server: McpServer, scopes: string[]) {
                 limit: effectiveLimit,
               });
 
+              const filteredResults = results.filter(
+                (result) => result.document.id !== exactMatch?.id
+              );
+              const breadcrumbs = await getBreadcrumbsForDocuments(
+                [
+                  ...(exactMatch ? [exactMatch] : []),
+                  ...filteredResults.map((r) => r.document),
+                ],
+                user
+              );
+
               const presented = await Promise.all(
-                results
-                  .filter((result) => result.document.id !== exactMatch?.id)
-                  .map(async (result) => {
-                    const doc = pathToUrl(
-                      user.team,
-                      await presentDocument(undefined, result.document, {
-                        includeData: false,
-                        includeText: false,
-                      })
-                    );
-                    const siblingIndex = indexMap?.get(result.document.id);
-                    return {
-                      ...doc,
-                      context: result.context,
-                      ...(siblingIndex !== undefined && {
-                        index: siblingIndex,
-                      }),
-                    };
-                  })
+                filteredResults.map(async (result) => {
+                  const doc = pathToUrl(
+                    user.team,
+                    await presentDocument(undefined, result.document, {
+                      includeData: false,
+                      includeText: false,
+                    })
+                  );
+                  const breadcrumb = breadcrumbs.get(result.document.id);
+                  const siblingIndex = indexMap?.get(result.document.id);
+                  return {
+                    document: doc,
+                    ...(breadcrumb !== undefined && { breadcrumb }),
+                    context: result.context,
+                    ...(siblingIndex !== undefined && {
+                      index: siblingIndex,
+                    }),
+                  };
+                })
               );
 
               if (exactMatch) {
@@ -150,9 +161,11 @@ export function documentTools(server: McpServer, scopes: string[]) {
                     includeText: false,
                   })
                 );
+                const breadcrumb = breadcrumbs.get(exactMatch.id);
                 const siblingIndex = indexMap?.get(exactMatch.id);
                 presented.unshift({
-                  ...doc,
+                  document: doc,
+                  ...(breadcrumb !== undefined && { breadcrumb }),
                   context: undefined,
                   ...(siblingIndex !== undefined && { index: siblingIndex }),
                 });
@@ -177,20 +190,27 @@ export function documentTools(server: McpServer, scopes: string[]) {
               limit: effectiveLimit,
             });
 
+            const breadcrumbs = await getBreadcrumbsForDocuments(
+              documents,
+              user
+            );
+
             const presented = await Promise.all(
               documents.map(async (document) => {
-                const result = pathToUrl(
+                const doc = pathToUrl(
                   user.team,
                   await presentDocument(undefined, document, {
                     includeData: false,
                     includeText: false,
                   })
                 );
+                const breadcrumb = breadcrumbs.get(document.id);
                 const siblingIndex = indexMap?.get(document.id);
-                if (siblingIndex !== undefined) {
-                  result.index = siblingIndex;
-                }
-                return result;
+                return {
+                  document: doc,
+                  ...(breadcrumb !== undefined && { breadcrumb }),
+                  ...(siblingIndex !== undefined && { index: siblingIndex }),
+                };
               })
             );
             return success(presented);
@@ -233,18 +253,8 @@ export function documentTools(server: McpServer, scopes: string[]) {
             });
             authorize(user, "readDocument", collection);
 
-            const documentStructure = await CacheHelper.getDataOrSet(
-              RedisPrefixHelper.getCollectionDocumentsKey(collection.id),
-              async () =>
-                (
-                  await Collection.findByPk(collection.id, {
-                    attributes: ["documentStructure"],
-                    includeDocumentStructure: true,
-                    rejectOnEmpty: true,
-                  })
-                ).documentStructure,
-              60
-            );
+            const documentStructure =
+              await collection.getCachedDocumentStructure();
 
             const tree = (documentStructure ?? []).map((node) =>
               presentNavigationNode(user.team, node)
@@ -275,27 +285,29 @@ export function documentTools(server: McpServer, scopes: string[]) {
             .string()
             .optional()
             .describe("The markdown content of the document."),
-          collectionId: z
-            .string()
-            .optional()
-            .describe("The collection to place the document in."),
-          parentDocumentId: z
-            .string()
-            .optional()
-            .describe("The parent document ID to nest this document under."),
-          icon: z
-            .string()
-            .optional()
-            .describe("An icon for the document, e.g. an emoji."),
-          color: z
-            .string()
-            .optional()
-            .describe("The hex color for the document icon, e.g. #FF0000."),
+          collectionId: optionalString().describe(
+            "The collection to place the document in."
+          ),
+          parentDocumentId: optionalString().describe(
+            "The parent document ID to nest this document under."
+          ),
+          icon: optionalString().describe(
+            "An icon for the document, e.g. an emoji."
+          ),
+          color: optionalString().describe(
+            "The hex color for the document icon, e.g. #FF0000."
+          ),
           publish: z
             .boolean()
             .optional()
             .describe(
               "Whether to publish the document. Defaults to true. Set to false to create as a draft."
+            ),
+          fullWidth: z
+            .boolean()
+            .optional()
+            .describe(
+              "Whether the document should occupy full width of the screen. Defaults to false."
             ),
         },
       },
@@ -337,26 +349,29 @@ export function documentTools(server: McpServer, scopes: string[]) {
             parentDocumentId: parentDocumentId,
             publish: input.publish !== false,
             collectionId: collection?.id,
+            fullWidth: input.fullWidth,
           });
 
-          const { text, ...attributes } = await presentDocument(
-            undefined,
-            document,
-            {
+          const [{ text, ...attributes }, breadcrumb] = await Promise.all([
+            presentDocument(undefined, document, {
               includeData: false,
               includeText: true,
               includeUpdatedAt: true,
-            }
-          );
+            }),
+            getDocumentBreadcrumb(document, user),
+          ]);
           return {
             content: [
               {
                 type: "text" as const,
-                text: JSON.stringify(pathToUrl(user.team, attributes)),
+                text: JSON.stringify({
+                  document: pathToUrl(user.team, attributes),
+                  ...(breadcrumb !== undefined && { breadcrumb }),
+                }),
               },
               {
                 type: "text" as const,
-                text: String(text ?? ""),
+                text: typeof text === "string" ? text : "",
               },
             ],
           } satisfies CallToolResult;
@@ -382,18 +397,12 @@ export function documentTools(server: McpServer, scopes: string[]) {
           id: z
             .string()
             .describe("The unique identifier of the document to move."),
-          collectionId: z
-            .string()
-            .optional()
-            .describe(
-              "The destination collection ID. Required if parentDocumentId is not provided."
-            ),
-          parentDocumentId: z
-            .string()
-            .optional()
-            .describe(
-              "The ID of the document to nest this document under. The document will be moved to the parent's collection."
-            ),
+          collectionId: optionalString().describe(
+            "The destination collection ID. Required if parentDocumentId is not provided."
+          ),
+          parentDocumentId: optionalString().describe(
+            "The ID of the document to nest this document under. The document will be moved to the parent's collection."
+          ),
           index: z
             .number()
             .int()
@@ -471,20 +480,27 @@ export function documentTools(server: McpServer, scopes: string[]) {
               }
             }
 
+            const breadcrumbs = await getBreadcrumbsForDocuments(
+              documents,
+              user
+            );
+
             const presented = await Promise.all(
-              documents.map(async (doc) => {
-                const result = pathToUrl(
+              documents.map(async (document) => {
+                const doc = pathToUrl(
                   user.team,
-                  await presentDocument(undefined, doc, {
+                  await presentDocument(undefined, document, {
                     includeData: false,
                     includeText: false,
                   })
                 );
-                const siblingIndex = indexMap.get(doc.id);
-                if (siblingIndex !== undefined) {
-                  result.index = siblingIndex;
-                }
-                return result;
+                const breadcrumb = breadcrumbs.get(document.id);
+                const siblingIndex = indexMap.get(document.id);
+                return {
+                  document: doc,
+                  ...(breadcrumb !== undefined && { breadcrumb }),
+                  ...(siblingIndex !== undefined && { index: siblingIndex }),
+                };
               })
             );
             return success(presented);
@@ -511,10 +527,7 @@ export function documentTools(server: McpServer, scopes: string[]) {
           id: z
             .string()
             .describe("The unique identifier of the document to update."),
-          title: z
-            .string()
-            .optional()
-            .describe("The new title for the document."),
+          title: optionalString().describe("The new title for the document."),
           text: z
             .string()
             .optional()
@@ -527,18 +540,12 @@ export function documentTools(server: McpServer, scopes: string[]) {
             .describe(
               'How to apply the text update. "replace" (default) replaces the entire document content. "append" adds text to the end. "prepend" adds text to the beginning. "patch" finds the exact markdown specified in findText and replaces only that portion, preserving the rest of the document including any rich formatting that cannot be represented in markdown.'
             ),
-          findText: z
-            .string()
-            .optional()
-            .describe(
-              'Required when editMode is "patch". The exact markdown substring to find in the document. This should be copied verbatim from the document\'s existing markdown content. The first occurrence will be replaced with the text parameter. Can span multiple blocks (paragraphs, headings, etc).'
-            ),
-          collectionId: z
-            .string()
-            .optional()
-            .describe(
-              "The collection ID to publish a draft to, required when publishing a draft that has no collection."
-            ),
+          findText: optionalString().describe(
+            'Required when editMode is "patch". The exact markdown substring to find in the document. This should be copied verbatim from the document\'s existing markdown content. The first occurrence will be replaced with the text parameter. Can span multiple blocks (paragraphs, headings, etc).'
+          ),
+          collectionId: optionalString().describe(
+            "The collection ID to publish a draft to, required when publishing a draft that has no collection."
+          ),
           icon: z
             .string()
             .nullable()
@@ -558,6 +565,12 @@ export function documentTools(server: McpServer, scopes: string[]) {
             .optional()
             .describe(
               "Set to true to publish a draft document, or false to convert a published document back to a draft."
+            ),
+          fullWidth: z
+            .boolean()
+            .optional()
+            .describe(
+              "Whether the document should occupy full width of the screen."
             ),
         },
       },
@@ -589,27 +602,84 @@ export function documentTools(server: McpServer, scopes: string[]) {
             });
           }
 
-          const { text, ...attributes } = await presentDocument(
-            undefined,
-            updated,
-            {
+          const [{ text, ...attributes }, breadcrumb] = await Promise.all([
+            presentDocument(undefined, updated, {
               includeData: false,
               includeText: true,
               includeUpdatedAt: true,
-            }
-          );
+            }),
+            getDocumentBreadcrumb(updated, user),
+          ]);
           return {
             content: [
               {
                 type: "text" as const,
-                text: JSON.stringify(pathToUrl(user.team, attributes)),
+                text: JSON.stringify({
+                  document: pathToUrl(user.team, attributes),
+                  ...(breadcrumb !== undefined && { breadcrumb }),
+                }),
               },
               {
                 type: "text" as const,
-                text: String(text ?? ""),
+                text: typeof text === "string" ? text : "",
               },
             ],
           } satisfies CallToolResult;
+        } catch (message) {
+          return error(message);
+        }
+      })
+    );
+  }
+
+  if (AuthenticationHelper.canAccess("documents.delete", scopes)) {
+    server.registerTool(
+      "delete_document",
+      {
+        title: "Delete document",
+        description:
+          "Deletes a document by its ID. The document is moved to the trash and can be restored later. Set archive to true to archive the document instead of deleting it.",
+        annotations: {
+          idempotentHint: false,
+          readOnlyHint: false,
+        },
+        inputSchema: {
+          id: z
+            .string()
+            .describe("The unique identifier of the document to delete."),
+          archive: z
+            .boolean()
+            .optional()
+            .describe(
+              "Set to true to archive the document instead of deleting it. Archived documents remain searchable in the archive view."
+            ),
+        },
+      },
+      withTracing("delete_document", async ({ id, archive }, context) => {
+        try {
+          const ctx = buildAPIContext(context);
+          const { user } = ctx.state.auth;
+
+          await sequelize.transaction(async (transaction) => {
+            ctx.state.transaction = transaction;
+            ctx.context.transaction = transaction;
+
+            const document = await Document.findByPk(id, {
+              userId: user.id,
+              rejectOnEmpty: true,
+              transaction,
+            });
+
+            if (archive) {
+              authorize(user, "archive", document);
+              await document.archiveWithCtx(ctx);
+            } else {
+              authorize(user, "delete", document);
+              await document.destroyWithCtx(ctx);
+            }
+          });
+
+          return success({ success: true });
         } catch (message) {
           return error(message);
         }
