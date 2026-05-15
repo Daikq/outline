@@ -1,5 +1,5 @@
 import invariant from "invariant";
-import { escapeRegExp, find, map } from "es-toolkit/compat";
+import { find, map } from "es-toolkit/compat";
 import queryParser from "pg-tsquery";
 import type {
   BindOrReplacements,
