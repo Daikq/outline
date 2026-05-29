@@ -1979,9 +1979,17 @@ mark {
   padding: 8px;
   user-select: none;
   cursor: default;
+  overflow: auto;
 
   * {
     font-family: ${props.theme.fontFamily};
+  }
+
+  svg {
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    height: auto;
   }
 
   &.empty {

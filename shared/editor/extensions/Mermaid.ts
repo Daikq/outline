@@ -128,6 +128,39 @@ function fontAwesomeToIconify(pack: IconPack, prefix: string): IconifyIconSet {
   return { prefix, icons };
 }
 
+/**
+ * Scale Mermaid SVG to the preview width and trim oversized viewBoxes so diagrams
+ * are not rendered as a tiny cluster in the corner of a large box.
+ *
+ * @param wrapper - the `.mermaid-diagram-wrapper` element containing the SVG.
+ */
+function fitMermaidSvgInWrapper(wrapper: HTMLElement): void {
+  const svg = wrapper.querySelector("svg");
+  if (!svg) {
+    return;
+  }
+
+  svg.style.display = "block";
+  svg.style.width = "100%";
+  svg.style.maxWidth = "100%";
+  svg.style.height = "auto";
+  svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+
+  try {
+    const bbox = svg.getBBox();
+    if (bbox.width > 0 && bbox.height > 0) {
+      const pad = 12;
+      const x = bbox.x - pad;
+      const y = bbox.y - pad;
+      const w = bbox.width + pad * 2;
+      const h = bbox.height + pad * 2;
+      svg.setAttribute("viewBox", `${x} ${y} ${w} ${h}`);
+    }
+  } catch {
+    // getBBox may fail before layout; CSS scaling above still applies.
+  }
+}
+
 class MermaidRenderer {
   readonly diagramId: string;
   readonly element: HTMLElement;
@@ -148,11 +181,12 @@ class MermaidRenderer {
     const element = this.element;
     const text = block.node.textContent;
 
-    const cacheKey = `${isDark ? "dark" : "light"}-${text}`;
+    const cacheKey = `v2-${isDark ? "dark" : "light"}-${text}`;
     const cache = Cache.get(cacheKey);
     if (cache) {
       element.classList.remove("parse-error", "empty");
       element.innerHTML = cache;
+      fitMermaidSvgInWrapper(element);
       return;
     }
 
@@ -168,7 +202,8 @@ class MermaidRenderer {
     renderElement.style.visibility = "hidden";
     renderElement.style.top = "0";
     renderElement.style.left = "0";
-    const width = this.editor.view?.dom.clientWidth ?? window.innerWidth;
+    const editorWidth = this.editor.view?.dom.clientWidth ?? 0;
+    const width = Math.max(editorWidth, 720, Math.min(window.innerWidth, 1400));
     renderElement.style.width = `${width}px`;
     renderElement.style.zIndex = "-1";
     document.body.appendChild(renderElement);
@@ -215,6 +250,7 @@ class MermaidRenderer {
         suppressErrorRendering: true,
         // TODO: Make dynamic based on the width of the editor or remove in
         // the future if Mermaid is able to handle this automatically.
+        flowchart: { useMaxWidth: true },
         gantt: { useWidth: 700 },
         pie: { useWidth: 700 },
         fontFamily: getComputedStyle(this.element).fontFamily || "inherit",
@@ -224,12 +260,14 @@ class MermaidRenderer {
 
       const { svg, bindFunctions } = await mermaid.render(tempId, text);
 
-      // Cache the rendered SVG so we won't need to calculate it again in the same session
-      if (text) {
-        Cache.set(cacheKey, svg);
-      }
       element.classList.remove("parse-error", "empty");
       element.innerHTML = svg;
+      fitMermaidSvgInWrapper(element);
+
+      // Cache the fitted SVG so we won't need to calculate it again in the same session
+      if (text) {
+        Cache.set(cacheKey, element.innerHTML);
+      }
 
       // Allow the user to interact with the diagram
       bindFunctions?.(element);
