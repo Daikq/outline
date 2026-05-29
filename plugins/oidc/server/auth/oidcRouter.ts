@@ -228,7 +228,28 @@ export function createOIDCRouter(
     )
   );
 
-  router.get(config.id, startOAuthFlow, passport.authenticate(config.id));
+  router.get(config.id, startOAuthFlow, async (ctx, next) => {
+    const team = await getTeamFromContext(ctx, {
+      includeHostQueryParam: true,
+    });
+    let extraScopes: string[] = [];
+
+    if (team) {
+      const authProvider = await AuthenticationProvider.findOne({
+        where: { name: config.id, teamId: team.id },
+      });
+
+      if (authProvider?.settings?.groupSyncEnabled) {
+        extraScopes = authProvider.settings.groupSyncScopes ?? ["groups"];
+      }
+    }
+
+    const scope = [...new Set([...scopes, ...extraScopes])].join(" ");
+
+    return passport.authenticate(config.id, {
+      scope,
+    })(ctx, next);
+  });
   router.get(`${config.id}.callback`, passportMiddleware(config.id));
   router.post(`${config.id}.callback`, passportMiddleware(config.id));
 }
