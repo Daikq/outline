@@ -8,7 +8,7 @@
 #   - MinIO bucket (outline)
 #
 # 用法:
-#   ./outline-dr-sync.sh              # 执行同步
+#   ./outline-dr-sync.sh              # 执行同步（自动 stop/start outline）
 #   ./outline-dr-sync.sh --dry-run    # 只检查，不写入
 #   ./outline-dr-sync.sh --backup-only # 只备份到 BACKUP_DIR，不灌库
 #
@@ -44,6 +44,10 @@ PRIMARY_OUTLINE_PG_CONTAINER="outline-postgres"
 PRIMARY_AUTHENTIK_PG_CONTAINER="authentik-db"
 STANDBY_OUTLINE_PG_CONTAINER="outline-postgres"
 STANDBY_AUTHENTIK_PG_CONTAINER="authentik-db"
+STANDBY_OUTLINE_CONTAINER="outline"
+
+# 同步前自动 stop outline、结束后 start（避免占库连接）
+MANAGE_OUTLINE_CONTAINER=true
 
 # Outline 数据库
 OUTLINE_PG_USER="user"
@@ -104,6 +108,7 @@ MC_IMAGE="minio/mc:RELEASE.2022-10-20T23-26-33Z"
 
 DRY_RUN=false
 BACKUP_ONLY=false
+OUTLINE_WAS_STOPPED=false
 
 for arg in "$@"; do
   case "$arg" in
@@ -289,7 +294,22 @@ remote_pg_dump() {
   local container="$1"
   local pg_user="$2"
   local pg_db="$3"
-  ssh_primary "docker exec ${container} pg_dump -U ${pg_user} -d ${pg_db} --clean --if-exists --no-owner --no-acl"
+  # 不用 --clean：灌库前会先 DROP SCHEMA CASCADE，避免外键依赖导致
+  # 「cannot drop constraint users_pkey … access_requests depends on it」
+  ssh_primary "docker exec ${container} pg_dump -U ${pg_user} -d ${pg_db} --no-owner --no-acl"
+}
+
+# PostgreSQL 标识符加引号（Outline 默认用户名为 user，是保留字）
+pg_sql_ident() {
+  local ident="${1//\"/\"\"}"
+  echo "\"${ident}\""
+}
+
+local_psql_exec() {
+  local container="$1"
+  local pg_user="$2"
+  local pg_db="$3"
+  docker exec -i "$container" psql -U "$pg_user" -d "$pg_db" -v ON_ERROR_STOP=1 -q "$@"
 }
 
 local_psql_restore() {
@@ -300,12 +320,104 @@ local_psql_restore() {
     > /dev/null
 }
 
+local_psql_run_file() {
+  local container="$1"
+  local pg_user="$2"
+  local pg_db="$3"
+  local sql_file="$4"
+  docker exec -i "$container" psql -U "$pg_user" -d "$pg_db" -v ON_ERROR_STOP=1 -q \
+    < "$sql_file"
+}
+
+# 灌库前清空从库（删除所有非系统 schema，含 Authentik 的 template 等）
+local_pg_reset_db() {
+  local label="$1"
+  local container="$2"
+  local pg_user="$3"
+  local pg_db="$4"
+
+  log "${label} 清空从库 (${pg_db})..."
+
+  local pg_user_sql sql_file
+  pg_user_sql="$(pg_sql_ident "$pg_user")"
+  sql_file="$(mktemp /tmp/outline-dr-reset-${pg_db}.XXXXXX.sql)"
+
+  cat > "$sql_file" <<EOSQL
+SET client_min_messages TO WARNING;
+
+SELECT pg_terminate_backend(pid)
+FROM pg_stat_activity
+WHERE datname = current_database()
+  AND pid <> pg_backend_pid();
+
+DO \$drop\$
+DECLARE
+  r RECORD;
+BEGIN
+  FOR r IN (
+    SELECT nspname
+    FROM pg_namespace
+    WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+      AND nspname NOT LIKE 'pg_temp_%'
+      AND nspname NOT LIKE 'pg_toast_temp_%'
+  ) LOOP
+    EXECUTE format('DROP SCHEMA IF EXISTS %I CASCADE', r.nspname);
+  END LOOP;
+END
+\$drop\$;
+
+CREATE SCHEMA IF NOT EXISTS public;
+GRANT ALL ON SCHEMA public TO ${pg_user_sql};
+GRANT ALL ON SCHEMA public TO public;
+EOSQL
+
+  if ! local_psql_run_file "$container" "$pg_user" "$pg_db" "$sql_file" > /dev/null 2>&1; then
+    rm -f "$sql_file"
+    log_err "${label} 清空失败（请先 stop 占用该库的服务，如 outline / authentik-server）"
+    return 1
+  fi
+
+  rm -f "$sql_file"
+}
+
 acquire_lock() {
   if ! mkdir "$LOCK_FILE" 2>/dev/null; then
     log_err "另一个同步任务正在运行（${LOCK_FILE}），跳过"
     exit 0
   fi
-  trap 'rm -rf "$LOCK_FILE"' EXIT
+  trap 'start_outline_standby; rm -rf "$LOCK_FILE"' EXIT
+}
+
+stop_outline_standby() {
+  if [[ "$MANAGE_OUTLINE_CONTAINER" != true ]]; then
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" == true || "$BACKUP_ONLY" == true ]]; then
+    log "[dry-run/backup-only] 跳过停止 ${STANDBY_OUTLINE_CONTAINER}"
+    return 0
+  fi
+
+  if docker ps --format '{{.Names}}' | grep -qx "$STANDBY_OUTLINE_CONTAINER"; then
+    log "停止 ${STANDBY_OUTLINE_CONTAINER}..."
+    docker stop "$STANDBY_OUTLINE_CONTAINER" > /dev/null
+    OUTLINE_WAS_STOPPED=true
+  else
+    log "${STANDBY_OUTLINE_CONTAINER} 未运行，跳过停止"
+  fi
+}
+
+start_outline_standby() {
+  if [[ "$OUTLINE_WAS_STOPPED" != true ]]; then
+    return 0
+  fi
+
+  log "启动 ${STANDBY_OUTLINE_CONTAINER}..."
+  if docker start "$STANDBY_OUTLINE_CONTAINER" > /dev/null 2>&1; then
+    OUTLINE_WAS_STOPPED=false
+  else
+    log_err "启动 ${STANDBY_OUTLINE_CONTAINER} 失败，请手动检查"
+  fi
 }
 
 check_prerequisites() {
@@ -579,6 +691,11 @@ sync_postgres_db() {
     return 0
   fi
 
+  if ! local_pg_reset_db "$label" "$standby_container" "$pg_user" "$pg_db"; then
+    cleanup_tmp_sql
+    return 1
+  fi
+
   if ! local_psql_restore "$standby_container" "$pg_user" "$pg_db" < "$tmp_sql"; then
     log_err "${label} 灌库失败"
     cleanup_tmp_sql
@@ -651,6 +768,8 @@ main() {
   log "========== 开始灾备同步 =========="
 
   check_prerequisites
+
+  stop_outline_standby
 
   sync_postgres_db "Outline" \
     "$PRIMARY_OUTLINE_PG_CONTAINER" \
