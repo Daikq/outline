@@ -1,5 +1,7 @@
 # 搜索配置说明（Postgres / Meilisearch / 主备双引擎）
 
+> Fork 全部定制索引见 [FORK_CUSTOMIZATIONS.md](./FORK_CUSTOMIZATIONS.md)。
+
 本文面向运维与管理员，说明 Outline 搜索后端的部署与环境变量配置方式，包含**单引擎**与**主备双引擎**两种模式的可直接复制模板。
 
 > 约定：下文中的 “引擎/后端 id” 指 `SEARCH_PROVIDER`（以及 `SEARCH_PROVIDER_FALLBACK`）填写的值，需要与已启用的搜索插件 id 匹配（例如 `postgres`、`meilisearch`）。

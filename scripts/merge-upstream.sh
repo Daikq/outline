@@ -8,6 +8,7 @@
 #   ./scripts/merge-upstream.sh --dry-run # 只 fetch，显示落后/领先提交数
 #
 # 推荐流程:
+#   0. 阅读 docs/FORK_CUSTOMIZATIONS.md（定制清单与易冲突文件）
 #   1. ./scripts/merge-upstream.sh
 #   2. 解冲突 → yarn install → 冒烟测试
 #   3. git checkout main && git merge integrate/upstream

@@ -21,6 +21,8 @@ This is the source code that runs [**Outline**](https://www.getoutline.com) and 
 
 If you'd like to run your own copy of Outline or contribute to development then this is the place for you.
 
+> **This fork (`Daikq/my_outline`)** adds Meilisearch search, OIDC group sync, DR sync scripts, and other customizations on top of upstream Outline. See **[docs/FORK_CUSTOMIZATIONS.md](docs/FORK_CUSTOMIZATIONS.md)** for the full list and upstream merge workflow.
+
 # Installation
 
 Please see the [documentation](https://docs.getoutline.com/s/hosting/) for running your own copy of Outline in a production configuration.
