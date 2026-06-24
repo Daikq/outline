@@ -1,0 +1,4 @@
+# Disable GitLab Auto DevOps for mirror-only repos (no CI).
+workflow:
+  rules:
+    - when: never
