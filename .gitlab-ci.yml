@@ -1,4 +1,10 @@
-# Disable GitLab Auto DevOps for mirror-only repos (no CI).
+# Mirror-only repo: block Auto DevOps; no automatic pipelines.
 workflow:
   rules:
     - when: never
+
+# GitLab CI lint requires at least one visible job (never runs automatically).
+noop:
+  script: echo "CI disabled for mirror-only repo"
+  when: manual
+  allow_failure: true
