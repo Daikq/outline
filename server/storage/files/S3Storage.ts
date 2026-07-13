@@ -7,6 +7,7 @@ import {
   GetObjectCommand,
   HeadObjectCommand,
   CopyObjectCommand,
+  PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
 import type { PresignedPostOptions } from "@aws-sdk/s3-presigned-post";
@@ -17,6 +18,7 @@ import fs from "fs-extra";
 import invariant from "invariant";
 import { compact } from "es-toolkit/compat";
 import tmp from "tmp";
+import { toError } from "@shared/utils/error";
 import env from "@server/env";
 import Logger from "@server/logging/Logger";
 import BaseStorage from "./BaseStorage";
@@ -47,7 +49,9 @@ export default class S3Storage extends BaseStorage {
     contentType = "image"
   ) {
     const params: PresignedPostOptions = {
-      Bucket: env.AWS_S3_UPLOAD_BUCKET_NAME as string,
+      // Presigned POST embeds the bucket in the form policy, so it must be the
+      // real bucket name — not getBucket(), which returns the accelerate URL.
+      Bucket: env.AWS_S3_UPLOAD_BUCKET_NAME ?? "",
       Key: key,
       Conditions: compact([
         ["content-length-range", 0, maxUploadSize],
@@ -63,6 +67,57 @@ export default class S3Storage extends BaseStorage {
     };
 
     return createPresignedPost(this.client, params);
+  }
+
+  /**
+   * Returns a presigned PUT URL with Content-Length signed into the request so
+   * S3 rejects uploads that do not match the declared size.
+   *
+   * @param key The path to store the file at.
+   * @param acl The ACL to use.
+   * @param contentLength The exact content length in bytes.
+   * @param contentType The content type of the file.
+   * @returns The presigned PUT URL and required headers.
+   */
+  public async getPresignedPut(
+    key: string,
+    _acl: string,
+    contentLength: number,
+    contentType: string
+  ): Promise<{ url: string; headers: Record<string, string> }> {
+    const contentDisposition = this.getContentDisposition(contentType);
+    const cacheControl = "max-age=31557600";
+
+    const command = new PutObjectCommand({
+      Bucket: this.getBucket(),
+      Key: key,
+      ContentType: contentType,
+      ContentLength: contentLength,
+      ContentDisposition: contentDisposition,
+      CacheControl: cacheControl,
+      ...(env.AWS_S3_ACL && { ACL: env.AWS_S3_ACL as ObjectCannedACL }),
+    });
+
+    let url = await getSignedUrl(this.client, command, {
+      expiresIn: 3600,
+    });
+
+    if (env.AWS_S3_ACCELERATE_URL) {
+      url = url.replace(
+        env.AWS_S3_UPLOAD_BUCKET_URL,
+        env.AWS_S3_ACCELERATE_URL
+      );
+    }
+
+    return {
+      url,
+      headers: {
+        "Content-Type": contentType,
+        "Content-Length": String(contentLength),
+        "Content-Disposition": contentDisposition,
+        "Cache-Control": cacheControl,
+      },
+    };
   }
 
   private getPublicEndpoint(isServerUpload?: boolean) {
@@ -171,10 +226,14 @@ export default class S3Storage extends BaseStorage {
           dateLessThan: new Date(Date.now() + expiresIn * 1000).toISOString(),
         });
       } catch (err) {
-        Logger.error("Failed to sign CloudFront URL, falling back to S3", err, {
-          key,
-          cfUrl,
-        });
+        Logger.error(
+          "Failed to sign CloudFront URL, falling back to S3",
+          toError(err),
+          {
+            key,
+            cfUrl,
+          }
+        );
         return this.getS3PresignedUrl(key, expiresIn);
       }
     }
@@ -302,10 +361,7 @@ export default class S3Storage extends BaseStorage {
     }
 
     // Ensure expiration does not exceed AWS S3 Signature V4 limit of 7 days
-    const clampedExpiresIn = Math.min(
-      expiresIn,
-      S3Storage.maxSignedUrlExpires
-    );
+    const clampedExpiresIn = Math.min(expiresIn, S3Storage.maxSignedUrlExpires);
 
     const command = new GetObjectCommand(params);
     const url = await getSignedUrl(this.client, command, {

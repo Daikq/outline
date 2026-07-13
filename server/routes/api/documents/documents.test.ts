@@ -1951,6 +1951,8 @@ describe("#documents.search", () => {
     expect(searchQuery.length).toBe(1);
     expect(searchQuery[0].results).toBe(0);
     expect(searchQuery[0].source).toBe("app");
+    expect(Number.isInteger(searchQuery[0].duration)).toBe(true);
+    expect(searchQuery[0].duration).toBeGreaterThanOrEqual(0);
   });
 
   it("should include individually shared docs with a user in search results", async () => {
@@ -4880,13 +4882,11 @@ describe("#documents.users", () => {
     });
 
     // add people to group
-    await Promise.all([
-      group.$add("user", ken, {
-        through: {
-          createdById: user.id,
-        },
-      }),
-    ]);
+    await group.$add("user", ken, {
+      through: {
+        createdById: user.id,
+      },
+    });
 
     // add people and groups to collection
     await Promise.all([

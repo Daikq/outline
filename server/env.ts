@@ -654,7 +654,9 @@ export class Environment {
    * Example: https://d1a2b3c4d5e6f.cloudfront.net (no trailing slash)
    */
   @IsOptional()
-  public AWS_CLOUDFRONT_URL = this.toOptionalString(environment.AWS_CLOUDFRONT_URL);
+  public AWS_CLOUDFRONT_URL = this.toOptionalString(
+    environment.AWS_CLOUDFRONT_URL
+  );
 
   /**
    * CloudFront key pair ID for signed download URLs. Required together with a
@@ -704,6 +706,16 @@ export class Environment {
    */
   @IsOptional()
   public AWS_S3_ACL = environment.AWS_S3_ACL ?? "private";
+
+  /**
+   * Which HTTP method to use for presigned uploads to S3-compatible storage.
+   * "post" uses multipart form upload (traditional S3 presigned POST).
+   * "put" uses a single PUT request with a presigned URL (required for
+   * providers like Cloudflare R2 that do not support presigned POST).
+   */
+  @IsIn(["put", "post"])
+  public AWS_S3_UPLOAD_METHOD =
+    this.toOptionalString(environment.AWS_S3_UPLOAD_METHOD) ?? "post";
 
   /**
    * Which file storage system to use

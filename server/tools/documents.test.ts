@@ -1,4 +1,4 @@
-import { CollectionPermission, Scope } from "@shared/types";
+import { CollectionPermission, DocumentPermission, Scope } from "@shared/types";
 import {
   buildUser,
   buildViewer,
@@ -6,10 +6,16 @@ import {
   buildDocument,
   buildTemplate,
   buildOAuthAuthentication,
+  buildGroup,
 } from "@server/test/factories";
-import { Document } from "@server/models";
+import {
+  Attachment,
+  Document,
+  GroupMembership,
+  UserMembership,
+} from "@server/models";
 import { getTestServer } from "@server/test/support";
-import { buildOAuthUser, callMcpTool } from "@server/test/McpHelper";
+import { buildOAuthUser, callMcpTool, parseMcpListContent } from "@server/test/McpHelper";
 
 const server = getTestServer();
 
@@ -41,6 +47,33 @@ describe("list_documents", () => {
     expect(
       (match.document as { commentCount?: number }).commentCount
     ).toBeUndefined();
+  });
+
+  it("does not return templates in recent documents", async () => {
+    const { user, accessToken } = await buildOAuthUser();
+    const collection = await buildCollection({
+      teamId: user.teamId,
+      userId: user.id,
+    });
+    const document = await buildDocument({
+      teamId: user.teamId,
+      userId: user.id,
+      collectionId: collection.id,
+    });
+    const template = await buildTemplate({
+      teamId: user.teamId,
+      userId: user.id,
+      collectionId: collection.id,
+    });
+
+    const res = await callMcpTool(server, accessToken, "list_documents");
+    const data = (res?.result?.content ?? []).map((c: { text: string }) =>
+      JSON.parse(c.text)
+    );
+
+    const ids = data.map((d: { document: { id: string } }) => d.document.id);
+    expect(ids).toContain(document.id);
+    expect(ids).not.toContain(template.id);
   });
 
   it("filters by collection", async () => {
@@ -81,6 +114,70 @@ describe("list_documents", () => {
     ).toBe(true);
   });
 
+  it("returns documents shared directly with the user", async () => {
+    const { user, accessToken } = await buildOAuthUser();
+    const author = await buildUser({ teamId: user.teamId });
+    // A document in a private collection the user is not a member of, shared
+    // directly with the user via a membership ("Shared with me").
+    const collection = await buildCollection({
+      teamId: author.teamId,
+      userId: author.id,
+      permission: null,
+    });
+    const document = await buildDocument({
+      teamId: author.teamId,
+      userId: author.id,
+      collectionId: collection.id,
+      title: "Metaphysics",
+    });
+    await UserMembership.create({
+      documentId: document.id,
+      userId: user.id,
+      createdById: author.id,
+      permission: DocumentPermission.Read,
+    });
+
+    const res = await callMcpTool(server, accessToken, "list_documents");
+    const data = (res?.result?.content ?? []).map((c: { text: string }) =>
+      JSON.parse(c.text)
+    );
+
+    const ids = data.map((d: { document: { id: string } }) => d.document.id);
+    expect(ids).toContain(document.id);
+  });
+
+  it("returns documents shared with the user via a group", async () => {
+    const { user, accessToken } = await buildOAuthUser();
+    const author = await buildUser({ teamId: user.teamId });
+    const collection = await buildCollection({
+      teamId: author.teamId,
+      userId: author.id,
+      permission: null,
+    });
+    const document = await buildDocument({
+      teamId: author.teamId,
+      userId: author.id,
+      collectionId: collection.id,
+      title: "Metaphysics",
+    });
+
+    const group = await buildGroup({ teamId: user.teamId });
+    await group.$add("user", user, { through: { createdById: author.id } });
+    await GroupMembership.create({
+      createdById: author.id,
+      groupId: group.id,
+      documentId: document.id,
+    });
+
+    const res = await callMcpTool(server, accessToken, "list_documents");
+    const data = (res?.result?.content ?? []).map((c: { text: string }) =>
+      JSON.parse(c.text)
+    );
+
+    const ids = data.map((d: { document: { id: string } }) => d.document.id);
+    expect(ids).toContain(document.id);
+  });
+
   it("does not return private documents via exact urlId match", async () => {
     const owner = await buildUser();
     const otherUser = await buildUser({ teamId: owner.teamId });
@@ -106,12 +203,15 @@ describe("list_documents", () => {
       query: privateDocument.urlId,
     });
 
-    const data = (res?.result?.content ?? []).map((c: { text?: string }) =>
-      JSON.parse(c.text ?? "{}")
+    expect(res?.result?.content).toEqual([{ type: "text", text: "[]" }]);
+
+    const data = parseMcpListContent<{ document: { id: string } }>(
+      res?.result?.content
     );
-    const ids = data.map((d: { document: { id: string } }) => d.document.id);
+    const ids = data.map((d) => d.document.id);
 
     expect(res?.result?.isError).not.toBe(true);
+    expect(ids).toHaveLength(0);
     expect(ids).not.toContain(privateDocument.id);
   });
 
@@ -165,6 +265,40 @@ describe("create_document", () => {
     expect(data.document.collectionId).toEqual(collection.id);
     expect(data.document.id).toBeDefined();
     expect(data.document.url).toMatch(/^https?:\/\//);
+  });
+
+  it("creates from HTML and preserves images as attachments", async () => {
+    const { user, accessToken } = await buildOAuthUser();
+    const collection = await buildCollection({
+      teamId: user.teamId,
+      userId: user.id,
+    });
+    const image =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+    const res = await callMcpTool(server, accessToken, "create_document", {
+      title: "HTML Document",
+      text: `<p>Hello <strong>HTML</strong></p><img alt="chart" src="data:image/png;base64,${image}" width="1" height="1">`,
+      format: "html",
+      collectionId: collection.id,
+    });
+    const data = JSON.parse(res?.result?.content?.[0]?.text ?? "{}");
+    const attachmentCount = await Attachment.count({
+      where: {
+        teamId: user.teamId,
+        userId: user.id,
+        contentType: "image/png",
+      },
+    });
+
+    expect(res?.result?.isError).toBeUndefined();
+    expect(data.document.title).toEqual("HTML Document");
+    expect(data.document.collectionId).toEqual(collection.id);
+    expect(res?.result?.content?.[1]?.text).toContain("Hello **HTML**");
+    expect(res?.result?.content?.[1]?.text).toContain(
+      "/api/attachments.redirect?id="
+    );
+    expect(attachmentCount).toEqual(1);
   });
 
   it("creates nested under parent document", async () => {
@@ -344,6 +478,55 @@ describe("update_document", () => {
 
     expect(data.document.title).toEqual("Updated Title");
     expect(data.document.url).toMatch(/^https?:\/\//);
+  });
+
+  it("errors when no fields are provided to update", async () => {
+    const { user, accessToken } = await buildOAuthUser();
+    const collection = await buildCollection({
+      teamId: user.teamId,
+      userId: user.id,
+    });
+    const document = await buildDocument({
+      teamId: user.teamId,
+      userId: user.id,
+      collectionId: collection.id,
+      text: "original text",
+    });
+
+    const res = await callMcpTool(server, accessToken, "update_document", {
+      id: document.id,
+    });
+
+    expect(res?.result?.isError).toBe(true);
+    expect(res?.result?.content?.[0]?.text).toContain(
+      "The update resulted in no changes to the document"
+    );
+
+    const reloaded = await Document.unscoped().findByPk(document.id);
+    expect(reloaded?.text).toEqual("original text");
+  });
+
+  it("errors when provided fields are identical to the current document", async () => {
+    const { user, accessToken } = await buildOAuthUser();
+    const collection = await buildCollection({
+      teamId: user.teamId,
+      userId: user.id,
+    });
+    const document = await buildDocument({
+      teamId: user.teamId,
+      userId: user.id,
+      collectionId: collection.id,
+    });
+
+    const res = await callMcpTool(server, accessToken, "update_document", {
+      id: document.id,
+      title: document.title,
+    });
+
+    expect(res?.result?.isError).toBe(true);
+    expect(res?.result?.content?.[0]?.text).toContain(
+      "The update resulted in no changes to the document"
+    );
   });
 
   it("unpublishes a document", async () => {
