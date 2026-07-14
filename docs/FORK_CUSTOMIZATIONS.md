@@ -20,7 +20,7 @@
 | Postgres 搜索增强  | snippet 安全、共享上下文高亮                                            | `plugins/search-postgres/`、`server/utils/SearchResultContext.ts` |
 | OIDC 组同步       | 从 userinfo claim 同步用户组（Authentik 等）                           | `plugins/oidc/server/groupSync/`                                 |
 | Mermaid 编辑器    | 图表尺寸与预览布局                                                     | `shared/editor/extensions/Mermaid.ts`                            |
-| 灾备同步           | 109 → 221 standby：Postgres / Authentik / MinIO                | `scripts/outline-dr-sync.sh`                                     |
+| 灾备同步           | 109 → 163 standby：Outline Postgres / MinIO（不同步 Casdoor）   | `scripts/outline-dr-sync.sh`                                     |
 | 上游合并脚本         | fetch + merge 到 integrate 分支                                  | `scripts/merge-upstream.sh`                                      |
 | 构建             | Yarn 4.11、skip-build 安装流程                                     | `Dockerfile.base`                                                |
 
@@ -146,13 +146,12 @@ OIDC_SCOPES=openid profile email offline_access groups
 
 **路径**：`scripts/outline-dr-sync.sh`
 
-在 **standby 宿主机**（脚本内默认 `192.168.13.221`）运行，通过 SSH + `docker exec` 从 **主库**（默认 `192.168.41.109`）同步：
+在 **standby 宿主机**（脚本内默认 `192.168.42.163`）运行，通过 SSH + `docker exec` 从 **主库**（默认 `192.168.41.109`）同步：
 
 - Outline Postgres
-- Authentik Postgres（可选，可保留 standby 本地 Provider URL）
 - MinIO `outline` bucket
 
-**不修改** compose / `.env`；同步前后自动 stop/start outline 容器。
+IdP（Casdoor）不同步，两边各自维护。**不修改** compose / `.env`；同步前后自动 stop/start outline 容器。
 
 ```bash
 ./scripts/outline-dr-sync.sh              # 执行同步
