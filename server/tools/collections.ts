@@ -12,6 +12,8 @@ import {
   error,
   getActorFromContext,
   buildAPIContext,
+  getPublicShareUrlForCollection,
+  getPublicShareUrlsForCollections,
   optionalString,
   pathToUrl,
   withTracing,
@@ -108,27 +110,35 @@ export function collectionTools(server: McpServer, scopes: string[]) {
               }
             }
 
-            const presented = await Promise.all(
-              collections
-                .filter((c) => c.id !== exactMatch?.id)
-                .map(async (collection) =>
-                  pathToUrl(
+            const matchedCollections = [
+              ...(exactMatch ? [exactMatch] : []),
+              ...collections.filter((c) => c.id !== exactMatch?.id),
+            ];
+            const [shareUrls, presented] = await Promise.all([
+              getPublicShareUrlsForCollections(
+                user.team,
+                matchedCollections.map((c) => c.id)
+              ),
+              Promise.all(
+                matchedCollections.map(async (collection) => ({
+                  collection,
+                  presented: pathToUrl(
                     user.team,
                     await presentCollection(undefined, collection)
-                  )
-                )
-            );
+                  ),
+                }))
+              ),
+            ]);
 
-            if (exactMatch) {
-              presented.unshift(
-                pathToUrl(
-                  user.team,
-                  await presentCollection(undefined, exactMatch)
-                )
-              );
-            }
+            const results = presented.map(({ collection, presented }) => {
+              const shareUrl = shareUrls.get(collection.id);
+              return {
+                ...presented,
+                ...(shareUrl !== undefined && { shareUrl }),
+              };
+            });
 
-            return success(presented);
+            return success(results);
           } catch (message) {
             return error(message);
           }
@@ -155,7 +165,7 @@ export function collectionTools(server: McpServer, scopes: string[]) {
             .optional()
             .describe("A markdown description for the collection."),
           icon: optionalString().describe(
-            "An icon for the collection, e.g. an emoji."
+            "An icon for the collection. May be an emoji or a named icon; read the outline://icons resource for the list of available icon names."
           ),
           color: optionalString().describe(
             "The hex color for the collection icon, e.g. #FF0000."
@@ -225,7 +235,7 @@ export function collectionTools(server: McpServer, scopes: string[]) {
             .nullable()
             .optional()
             .describe(
-              "An icon for the collection, e.g. an emoji. Set to null to remove."
+              "An icon for the collection. Set to null to remove. May be an emoji or a named icon; read the outline://icons resource for the list of available icon names."
             ),
           color: z
             .string()
@@ -272,10 +282,17 @@ export function collectionTools(server: McpServer, scopes: string[]) {
 
           await collection.saveWithCtx(ctx);
 
-          const presented = pathToUrl(
+          const shareUrl = await getPublicShareUrlForCollection(
             user.team,
-            await presentCollection(undefined, collection)
+            collection.id
           );
+          const presented = {
+            ...pathToUrl(
+              user.team,
+              await presentCollection(undefined, collection)
+            ),
+            ...(shareUrl !== undefined && { shareUrl }),
+          };
           return success(presented);
         } catch (message) {
           return error(message);

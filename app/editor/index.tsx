@@ -38,6 +38,7 @@ import { basicExtensions as extensions } from "@shared/editor/nodes";
 import type ReactNode from "@shared/editor/nodes/ReactNode";
 import type {
   ComponentProps,
+  EditorNotice,
   SelectionToolbarMenuDescriptor,
 } from "@shared/editor/types";
 import type {
@@ -63,6 +64,7 @@ import type { LightboxImage } from "@shared/editor/lib/Lightbox";
 import { LightboxImageFactory } from "@shared/editor/lib/Lightbox";
 import Lightbox from "~/components/Lightbox";
 import { anchorPlugin } from "@shared/editor/plugins/AnchorPlugin";
+import { toastNotice } from "./toastNotice";
 
 export type Props = {
   /** An optional identifier for the editor context. It is used to persist local settings */
@@ -161,6 +163,11 @@ export type Props = {
   ) => void;
   /** Callback when user presses any key with document focused */
   onKeyDown?: (event: React.KeyboardEvent<HTMLDivElement>) => void;
+  /**
+   * Callback used to surface a short notice to the user. Defaults to rendering
+   * a toast so that shared editor code stays agnostic of the toast library.
+   */
+  onNotice?: EditorNotice;
   /** Collection of embed types to render in the document */
   embeds: EmbedDescriptor[];
   /** Display preferences for the logged in user, if any. */
@@ -182,6 +189,8 @@ type State = {
   isEditorFocused: boolean;
   /** Image that's being currently viewed in Lightbox */
   activeLightboxImage: LightboxImage | null;
+  /** The comment thread currently highlighted from its gutter indicator */
+  hoveredCommentId: string | null;
 };
 
 /**
@@ -204,6 +213,7 @@ export class Editor extends React.PureComponent<
     onFileUploadStop: () => {
       // no default behavior
     },
+    onNotice: toastNotice,
     embeds: [],
     extensions,
   };
@@ -212,6 +222,7 @@ export class Editor extends React.PureComponent<
     isRTL: false,
     isEditorFocused: false,
     activeLightboxImage: null,
+    hoveredCommentId: null,
   };
 
   isInitialized = false;
@@ -933,6 +944,19 @@ export class Editor extends React.PureComponent<
     this.portalDestroyers.delete(element);
   }
 
+  /**
+   * Highlight (or clear) the comment thread whose gutter indicator is hovered.
+   * Applied as container CSS rather than by mutating the mark's DOM directly,
+   * which would trip ProseMirror's mutation observer and force a redraw.
+   *
+   * @param commentId - The comment thread id to highlight, or null to clear.
+   */
+  public setHoveredCommentId = (commentId: string | null) => {
+    if (this.state.hoveredCommentId !== commentId) {
+      this.setState({ hoveredCommentId: commentId });
+    }
+  };
+
   public render() {
     const { readOnly, canUpdate, grow, style, className, onKeyDown } =
       this.props;
@@ -956,6 +980,7 @@ export class Editor extends React.PureComponent<
               readOnly={readOnly}
               readOnlyWriteCheckboxes={canUpdate}
               focusedCommentId={this.props.focusedCommentId}
+              hoveredCommentId={this.state.hoveredCommentId ?? undefined}
               userId={this.props.userId}
               editorStyle={this.props.editorStyle}
               commenting={!!this.props.onClickCommentMark}
@@ -1001,6 +1026,7 @@ export class Editor extends React.PureComponent<
 const EditorContainer = styled(Styles)<{
   userId?: string;
   focusedCommentId?: string;
+  hoveredCommentId?: string;
 }>`
   ${(props) =>
     props.focusedCommentId &&
@@ -1014,6 +1040,24 @@ const EditorContainer = styled(Styles)<{
         }
       }
       a#comment-${props.focusedCommentId}
+        ~ span.component-image
+        div.image-wrapper {
+        outline: ${props.theme.commentedImageOutlineDark} solid 2px;
+      }
+    `}
+
+  ${(props) =>
+    props.hoveredCommentId &&
+    props.hoveredCommentId !== props.focusedCommentId &&
+    css`
+      span#comment-${props.hoveredCommentId} {
+        background: ${props.theme.commentMarkBackground};
+
+        * {
+          background: transparent !important;
+        }
+      }
+      a#comment-${props.hoveredCommentId}
         ~ span.component-image
         div.image-wrapper {
         outline: ${props.theme.commentedImageOutlineDark} solid 2px;
