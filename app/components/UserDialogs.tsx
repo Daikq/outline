@@ -13,6 +13,8 @@ import Input from "~/components/Input";
 import useCurrentUser from "~/hooks/useCurrentUser";
 import useStores from "~/hooks/useStores";
 import ImageInput from "~/scenes/Settings/components/ImageInput";
+import type { ImageUploadHandle } from "~/scenes/Settings/components/ImageUpload";
+import { performBatch } from "~/actions/definitions/common";
 import { client } from "~/utils/ApiClient";
 import Text from "./Text";
 
@@ -21,18 +23,23 @@ type Props = {
   onSubmit: () => void;
 };
 
+type BulkProps = {
+  users: User[];
+  onSubmit: () => void;
+};
+
 export function UserChangeRoleDialog({
-  user,
+  users,
   role,
   onSubmit,
-}: Props & {
+}: BulkProps & {
   role: UserRole;
 }) {
   const { t } = useTranslation();
-  const { users } = useStores();
+  const { users: usersStore } = useStores();
 
   const handleSubmit = async () => {
-    await users.updateRole(user, role);
+    await performBatch(users, (user) => usersStore.updateRole(user, role));
     onSubmit();
   };
 
@@ -51,20 +58,31 @@ export function UserChangeRoleDialog({
 
   return (
     <ConfirmationDialog onSubmit={handleSubmit} savingText={`${t("Saving")}…`}>
-      {t("Are you sure you want to make {{ userName }} a {{ role }}?", {
-        role,
-        userName: user.name,
-      })}{" "}
+      {users.length === 1
+        ? t(
+            "Are you sure you want to change the role of {{ userName }} to {{ role }}?",
+            {
+              role,
+              userName: users[0].name,
+            }
+          )
+        : t(
+            "Are you sure you want to change the role of {{ count }} user to {{ role }}?",
+            {
+              role,
+              count: users.length,
+            }
+          )}{" "}
       {accessNote}
     </ConfirmationDialog>
   );
 }
 
-export function UserDeleteDialog({ user, onSubmit }: Props) {
+export function UserDeleteDialog({ users, onSubmit }: BulkProps) {
   const { t } = useTranslation();
 
   const handleSubmit = async () => {
-    await user.delete();
+    await performBatch(users, (user) => user.delete());
     onSubmit();
   };
 
@@ -75,22 +93,29 @@ export function UserDeleteDialog({ user, onSubmit }: Props) {
       savingText={`${t("Deleting")}…`}
       danger
     >
-      {t(
-        "Are you sure you want to permanently delete {{ userName }}? This operation is unrecoverable. Any API keys, webhooks, and integrations they created will stop working — consider suspending the user instead.",
-        {
-          userName: user.name,
-        }
-      )}
+      {users.length === 1
+        ? t(
+            "Are you sure you want to permanently delete {{ userName }}? This operation is unrecoverable. Any API keys, webhooks, and integrations they created will stop working — consider suspending the user instead.",
+            {
+              userName: users[0].name,
+            }
+          )
+        : t(
+            "Are you sure you want to permanently delete {{ count }} user? This operation is unrecoverable. Any API keys, webhooks, and integrations they created will stop working — consider suspending them instead.",
+            {
+              count: users.length,
+            }
+          )}
     </ConfirmationDialog>
   );
 }
 
-export function UserSuspendDialog({ user, onSubmit }: Props) {
+export function UserSuspendDialog({ users, onSubmit }: BulkProps) {
   const { t } = useTranslation();
-  const { users } = useStores();
+  const { users: usersStore } = useStores();
 
   const handleSubmit = async () => {
-    await users.suspend(user);
+    await performBatch(users, (user) => usersStore.suspend(user));
     onSubmit();
   };
 
@@ -100,12 +125,19 @@ export function UserSuspendDialog({ user, onSubmit }: Props) {
       savingText={`${t("Saving")}…`}
       danger
     >
-      {t(
-        "Are you sure you want to suspend {{ userName }}? Suspended users will be prevented from logging in.",
-        {
-          userName: user.name,
-        }
-      )}
+      {users.length === 1
+        ? t(
+            "Are you sure you want to suspend {{ userName }}? Suspended users will be prevented from logging in.",
+            {
+              userName: users[0].name,
+            }
+          )
+        : t(
+            "Are you sure you want to suspend {{ count }} user? Suspended users will be prevented from logging in.",
+            {
+              count: users.length,
+            }
+          )}
     </ConfirmationDialog>
   );
 }
@@ -135,7 +167,7 @@ export function UserChangeNameDialog({ user, onSubmit }: Props) {
         name="name"
         label={t("New name")}
         onChange={handleChange}
-        error={!name ? t("Name can't be empty") : undefined}
+        error={!name ? t("Name can’t be empty") : undefined}
         value={name}
         maxLength={UserValidation.maxNameLength}
         showCharacterCount
@@ -152,6 +184,11 @@ export const UserChangeAvatarDialog = observer(function UserChangeAvatarDialog({
   onSubmit,
 }: Props) {
   const { t } = useTranslation();
+  const imageRef = React.useRef<ImageUploadHandle>(null);
+
+  const handleReplace = () => {
+    imageRef.current?.open();
+  };
 
   const handleAvatarChange = async (avatarUrl: string | null) => {
     try {
@@ -174,15 +211,21 @@ export const UserChangeAvatarDialog = observer(function UserChangeAvatarDialog({
           onSuccess={handleAvatarChange}
           onError={handleAvatarError}
           model={user}
-          showRemoveOption={false}
+          showActions={false}
+          ref={imageRef}
         />
       </Flex>
-      <Flex justify="flex-end" gap={8}>
-        {user.avatarUrl && (
-          <Button onClick={() => handleAvatarChange(null)} neutral>
-            {t("Remove")}
+      <Flex justify="space-between" gap={8}>
+        <Flex gap={8}>
+          <Button onClick={handleReplace} neutral>
+            {user.avatarUrl ? t("Replace") : t("Upload")}…
           </Button>
-        )}
+          {user.avatarUrl && (
+            <Button onClick={() => handleAvatarChange(null)} neutral>
+              {t("Delete")}
+            </Button>
+          )}
+        </Flex>
         <Button onClick={onSubmit}>{t("Done")}</Button>
       </Flex>
     </Flex>
@@ -240,7 +283,7 @@ export function UserChangeEmailDialog({ user, onSubmit }: Props) {
         name="email"
         label={t("New email")}
         onChange={handleChange}
-        error={!email ? t("Email can't be empty") : error}
+        error={!email ? t("Email can’t be empty") : error}
         value={email}
         maxLength={UserValidation.maxEmailLength}
         showCharacterCount

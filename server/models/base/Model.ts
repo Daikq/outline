@@ -1,9 +1,11 @@
 import isEqual from "fast-deep-equal";
+import { isUndefined, omitBy } from "es-toolkit";
 import { isArray, isObject, pick } from "es-toolkit/compat";
 import type {
   Attributes,
   CreateOptions,
   CreationAttributes,
+  DestroyOptions,
   FindOptions,
   FindOrCreateOptions,
   ModelStatic,
@@ -24,6 +26,7 @@ import Logger from "@server/logging/Logger";
 import type { Replace, APIContext } from "@server/types";
 import { getChangesetSkipped } from "../decorators/Changeset";
 import { InternalError } from "@server/errors";
+import { afterCommit } from "@server/storage/transaction";
 
 export type EventOverrideOptions = {
   /** Override the default event name. */
@@ -46,10 +49,17 @@ type EventOptions = EventOverrideOptions & {
 export type HookContext = APIContext["context"] & { event?: EventOptions };
 
 class Model<
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Sequelize's Attributes<M> resolves to never under object default; load-bearing for static helpers like saveWithCtx<M extends Model>.
+  // oxlint-disable-next-line @typescript-eslint/no-explicit-any -- Sequelize's Attributes<M> resolves to never under object default; load-bearing for static helpers like saveWithCtx<M extends Model>.
   TModelAttributes extends object = any,
   TCreationAttributes extends object = TModelAttributes,
 > extends SequelizeModel<TModelAttributes, TCreationAttributes> {
+  /**
+   * Disables Sequelize's public class field detection, which reports a false positive for the
+   * per-instance accessors that sequelize-strict-attributes installs on attributes omitted from
+   * a query's selection.
+   */
+  static _overwrittenAttributesChecked = true;
+
   /**
    * The namespace to use for events - defaults to the table name if none is provided.
    */
@@ -74,7 +84,7 @@ class Model<
   }
 
   /**
-   * This is the same as calling `set` and then calling `save`.
+   * This is the same as calling `fill` and then calling `save`.
    */
   public updateWithCtx(
     ctx: APIContext,
@@ -88,8 +98,19 @@ class Model<
         publish: true,
       },
     };
-    this.set(keys);
+    this.fill(keys);
     return this.save(hookContext);
+  }
+
+  /**
+   * Sets the given attributes on the instance, skipping any with an undefined
+   * value. Use `null` to clear an attribute.
+   *
+   * @param keys the attributes to set.
+   * @returns the instance.
+   */
+  public fill(keys: Partial<TModelAttributes>) {
+    return this.set(omitBy(keys, isUndefined));
   }
 
   /**
@@ -178,6 +199,34 @@ class Model<
       }
       throw err;
     }
+  }
+
+  /**
+   * Destroys every row that matches the given options, publishing an event for
+   * each. Rows are matched when the destroy runs, so rows written after the
+   * options were prepared are destroyed too.
+   *
+   * @param ctx The API context.
+   * @param options The destroy options.
+   * @param eventOpts Optional event override options.
+   * @returns the number of destroyed rows.
+   */
+  public static destroyWithCtx<M extends Model>(
+    this: ModelStatic<M>,
+    ctx: APIContext,
+    options: DestroyOptions<Attributes<M>>,
+    eventOpts?: EventOverrideOptions
+  ) {
+    const hookContext = {
+      ...ctx.context,
+      ...options,
+      individualHooks: true,
+      event: {
+        ...eventOpts,
+        publish: true,
+      },
+    };
+    return this.destroy(hookContext);
   }
 
   /**
@@ -283,33 +332,58 @@ class Model<
       );
     }
 
+    const collectionId =
+      "collectionId" in model
+        ? model.collectionId
+        : model instanceof models.collection
+          ? model.id
+          : undefined;
+
+    const documentId =
+      "documentId" in model
+        ? model.documentId
+        : model instanceof models.document
+          ? model.id
+          : undefined;
+
+    let teamId =
+      "teamId" in model
+        ? model.teamId
+        : model instanceof models.team
+          ? model.id
+          : context.auth?.user?.teamId;
+
+    // Membership-style models (e.g. UserMembership, GroupMembership) carry no
+    // teamId of their own, so derive it from the associated document or
+    // collection when the mutating context has no authenticated team. This
+    // guarantees events are never persisted without a team.
+    if (!teamId && (documentId || collectionId)) {
+      const parent = documentId
+        ? await models.document.unscoped().findByPk(documentId, {
+            attributes: ["teamId"],
+            paranoid: false,
+            transaction: context.transaction,
+          })
+        : await models.collection.unscoped().findByPk(collectionId, {
+            attributes: ["teamId"],
+            paranoid: false,
+            transaction: context.transaction,
+          });
+      teamId = parent?.getDataValue("teamId") ?? teamId;
+    }
+
     const attrs = {
       name: `${namespace}.${context.event.name ?? name}`,
       modelId: "modelId" in model ? model.modelId : model.id,
-      collectionId:
-        "collectionId" in model
-          ? model.collectionId
-          : model instanceof models.collection
-            ? model.id
-            : undefined,
-      documentId:
-        "documentId" in model
-          ? model.documentId
-          : model instanceof models.document
-            ? model.id
-            : undefined,
+      collectionId,
+      documentId,
       userId:
         "userId" in model
           ? model.userId
           : model instanceof models.user
             ? model.id
             : undefined,
-      teamId:
-        "teamId" in model
-          ? model.teamId
-          : model instanceof models.team
-            ? model.id
-            : context.auth?.user.teamId,
+      teamId,
       actorId:
         context.auth?.user?.id ??
         (model instanceof models.user && name === "create"
@@ -325,15 +399,12 @@ class Model<
       return models.event.create(attrs, {
         transaction: context.transaction,
       });
-    } else if (context.transaction) {
-      (context.transaction.parent || context.transaction).afterCommit(() =>
-        // @ts-expect-error Event class
-        models.event.schedule(attrs)
-      );
-    } else {
-      // @ts-expect-error Event class
-      return models.event.schedule(attrs);
     }
+
+    return afterCommit(context.transaction, () =>
+      // @ts-expect-error Event class
+      models.event.schedule(attrs)
+    );
   }
 
   /**
@@ -344,6 +415,7 @@ class Model<
    * @return The total number of results processed.
    */
   static async findAllInBatches<T extends Model>(
+    this: ModelStatic<T>,
     query: Omit<Replace<FindOptions<T>, "limit", "batchLimit">, "order"> & {
       /** The maximum number of results to return, after which the query will stop. */
       totalLimit?: number;
@@ -412,7 +484,6 @@ class Model<
         offset: currentOffset,
         where: cursor ? { [Op.and]: [rest.where ?? {}, cursor] } : rest.where,
       };
-      // @ts-expect-error this T
       results = await this.findAll<T>(findOptions);
       total += results.length;
       await callback(results, findOptions);
@@ -471,8 +542,10 @@ class Model<
       ) {
         const difference = Object.keys(previous)
           .concat(Object.keys(current))
-          // @ts-expect-error TODO
-          .filter((key) => !isEqual(previous[key], current[key]));
+          .filter(
+            (key) =>
+              !isEqual(Reflect.get(previous, key), Reflect.get(current, key))
+          );
 
         previousAttributes[change] = pick(
           previous,

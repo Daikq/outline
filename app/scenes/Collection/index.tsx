@@ -48,6 +48,7 @@ import MembershipPreview from "./components/MembershipPreview";
 import Navigation, { CollectionTab } from "./components/Navigation";
 import Notices from "./components/Notices";
 import Overview from "./components/Overview";
+import { CollectionMeta } from "./components/CollectionMeta";
 import { Header } from "./components/Header";
 import usePersistedState from "~/hooks/usePersistedState";
 import useCurrentUser from "~/hooks/useCurrentUser";
@@ -97,7 +98,7 @@ const CollectionScene = observer(function CollectionScene_() {
   }, [collection, collection?.name, history, id, match.url]);
 
   useEffect(() => {
-    if (collection) {
+    if (collection && !collection.isPersonal) {
       ui.setActiveCollection(collection.id);
     }
 
@@ -115,6 +116,9 @@ const CollectionScene = observer(function CollectionScene_() {
     }
 
     void fetchData();
+    // Fetched once on mount, the slug in `id` also changes when the collection
+    // is renamed which must not trigger a refetch.
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -136,12 +140,17 @@ const CollectionScene = observer(function CollectionScene_() {
     return <Loading />;
   }
 
+  // A personal collection is only shown in the sidebar, it has no page.
+  if (collection.isPersonal) {
+    return <Error404 />;
+  }
+
   const showOverview = can.update || hasDescription;
 
   return (
     <Scene
       centered={false}
-      textTitle={collection.name}
+      textTitle={collection.displayName}
       left={
         collection.isArchived ? (
           <CollectionBreadcrumb collection={collection} />
@@ -157,12 +166,14 @@ const CollectionScene = observer(function CollectionScene_() {
       title={
         <>
           <CollectionIcon collection={collection} expanded />
-          &nbsp;{collection.name}
+          &nbsp;{collection.displayName}
         </>
       }
       actions={
         <>
-          <MembershipPreview collection={collection} />
+          {!collection.isPersonal && (
+            <MembershipPreview collection={collection} />
+          )}
           <Actions
             collection={collection}
             isEditing={isEditRoute}
@@ -172,7 +183,7 @@ const CollectionScene = observer(function CollectionScene_() {
       }
     >
       <DropToImport
-        accept={documents.importFileTypesString}
+        accept={documents.importFileTypesAccept}
         disabled={!can.createDocument}
         collectionId={collection.id}
       >
@@ -182,11 +193,12 @@ const CollectionScene = observer(function CollectionScene_() {
             collection={collection}
             isEditing={isEditRoute || !user?.separateEditMode}
           />
+          <CollectionMeta collection={collection} />
 
           <PinnedDocuments
             pins={pins}
-            canUpdate={can.update}
             placeholderCount={count}
+            collapseKey={collection.id}
           />
 
           <Content>

@@ -1,4 +1,5 @@
 import { createReadStream } from "node:fs";
+import { subMinutes } from "date-fns";
 import path from "node:path";
 import type { File } from "formidable";
 import type {
@@ -30,13 +31,11 @@ import Team from "./Team";
 import User from "./User";
 import IdModel from "./base/IdModel";
 import { SkipChangeset } from "./decorators/Changeset";
-import Fix from "./decorators/Fix";
 import Length from "./validators/Length";
 import Logger from "@server/logging/Logger";
 import { Buckets } from "./helpers/AttachmentHelper";
 
 @Table({ tableName: "attachments", modelName: "attachment" })
-@Fix
 class Attachment extends IdModel<
   InferAttributes<Attachment>,
   Partial<InferCreationAttributes<Attachment>>
@@ -156,6 +155,23 @@ class Attachment extends IdModel<
       key: this.key,
       acl: this.acl,
     });
+  }
+
+  /**
+   * Record that the attachment was accessed. The write happens at most once
+   * every five minutes.
+   *
+   * @returns A promise resolving to the attachment.
+   */
+  async updateAccessedAt() {
+    const fiveMinutesAgo = subMinutes(new Date(), 5);
+
+    if (this.lastAccessedAt && this.lastAccessedAt >= fiveMinutesAgo) {
+      return this;
+    }
+
+    this.lastAccessedAt = new Date();
+    return this.save({ silent: true });
   }
 
   // hooks

@@ -10,7 +10,7 @@ import Scene from "~/components/Scene";
 import Text from "~/components/Text";
 import useCurrentUser from "~/hooks/useCurrentUser";
 import useStores from "~/hooks/useStores";
-import ExportDialog from "../../components/ExportDialog";
+import { ExportDialog } from "~/components/Export/ExportDialog";
 import FileOperationListItem from "./components/FileOperationListItem";
 
 function Export() {
@@ -35,7 +35,7 @@ function Export() {
       <Heading>{t("Export")}</Heading>
       <Text as="p" type="secondary">
         <Trans
-          defaults="A full export might take some time, consider exporting a single document or collection. You may leave this page once the export has started – if you have notifications enabled, we will email a link to <em>{{ userEmail }}</em> when it’s complete."
+          defaults="A full export might take some time. Consider exporting a single document or collection. You may leave this page once the export has started – if you have notifications enabled, we will email a link to <em>{{ userEmail }}</em> when it’s complete."
           values={{
             userEmail: user.email,
           }}

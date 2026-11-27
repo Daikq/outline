@@ -2,7 +2,10 @@ import type MarkdownIt from "markdown-it";
 import type StateCore from "markdown-it/lib/rules_core/state_core.mjs";
 import type Token from "markdown-it/lib/token.mjs";
 import { v4 as uuidv4 } from "uuid";
+import isUUID from "validator/lib/isUUID";
+import { MentionDisplay, MentionType } from "../../types";
 import parseMentionUrl from "@shared/utils/parseMentionUrl";
+import { sanitizeUrl } from "@shared/utils/urls";
 
 /**
  * Check whether a URL is a valid mention:// href.
@@ -13,6 +16,52 @@ import parseMentionUrl from "@shared/utils/parseMentionUrl";
 function isMentionHref(href: string) {
   const { mentionType, modelId } = parseMentionUrl(href);
   return mentionType !== undefined && modelId !== undefined;
+}
+
+/**
+ * Parse an href that points at an external resource that can be represented as
+ * a mention.
+ *
+ * @param href the URL string to parse.
+ * @returns the parsed URL, or undefined when the href cannot be mentioned.
+ */
+function parseExternalHref(href: string): URL | undefined {
+  try {
+    const url = new URL(href);
+    return url.protocol === "http:" || url.protocol === "https:"
+      ? url
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Matches the links that document and collection mentions are written as. */
+const internalHrefRegex = /^\/(doc|collection)\/([^/#?]+)(?:#(.+))?$/;
+
+/**
+ * Parse an href that points at a document or collection by id.
+ *
+ * @param href the URL string to parse.
+ * @returns the mention type, model id and anchor, or undefined when the href
+ * does not point at a document or collection by id.
+ */
+function parseInternalHref(
+  href: string
+): { type: MentionType; modelId: string; anchorId?: string } | undefined {
+  const match = internalHrefRegex.exec(href);
+  if (!match) {
+    return undefined;
+  }
+
+  const [, kind, modelId, anchorId] = match;
+  if (!isUUID(modelId)) {
+    return undefined;
+  }
+  if (kind === "collection") {
+    return anchorId ? undefined : { type: MentionType.Collection, modelId };
+  }
+  return { type: MentionType.Document, modelId, anchorId };
 }
 
 /**
@@ -37,14 +86,26 @@ function parseMentionHref(href: string): {
   return { id: id ?? uuidv4(), type: mentionType, modelId };
 }
 
-function renderMention(tokens: Token[], idx: number) {
-  const id = tokens[idx].attrGet("id");
-  const mType = tokens[idx].attrGet("type");
-  const mId = tokens[idx].attrGet("modelId");
-  const label = tokens[idx].content;
+const renderMention = (md: MarkdownIt) => (tokens: Token[], idx: number) => {
+  // The label and attributes originate in the document, and markdown-it leaves
+  // any markup in them intact when `html` is disabled, so everything written
+  // into the tag is escaped here.
+  const esc = (value: string | null) => md.utils.escapeHtml(value ?? "");
 
-  return `<span id="${id}" class="mention" data-type="${mType}" data-id="${mId}">${label}</span>`;
-}
+  const id = esc(tokens[idx].attrGet("id"));
+  const mType = esc(tokens[idx].attrGet("type"));
+  const mId = esc(tokens[idx].attrGet("modelId"));
+  const href = tokens[idx].attrGet("href");
+  const label = esc(tokens[idx].content);
+  const display =
+    tokens[idx].attrGet("display") === MentionDisplay.Card
+      ? ` data-display="${MentionDisplay.Card}"`
+      : "";
+
+  return href
+    ? `<a id="${id}" class="mention" href="${esc(sanitizeUrl(href) ?? "")}" data-type="${mType}" data-id="${mId}"${display}>${label}</a>`
+    : `<span id="${id}" class="mention" data-type="${mType}" data-id="${mId}"${display}>${label}</span>`;
+};
 
 function parseMentions(state: StateCore) {
   for (let i = 0; i < state.tokens.length; i++) {
@@ -75,9 +136,18 @@ function parseMentions(state: StateCore) {
         return false;
       }
 
-      // "link_open" token should have valid href
+      // "link_open" token should have a mention:// href, or an external href
+      // that can be represented as a mention.
       const attr = openToken.attrs?.[0];
-      if (!(attr && attr[0] === "href" && isMentionHref(attr[1]))) {
+      if (
+        !(
+          attr &&
+          attr[0] === "href" &&
+          (isMentionHref(attr[1]) ||
+            parseExternalHref(attr[1]) ||
+            parseInternalHref(attr[1]))
+        )
+      ) {
         return false;
       }
 
@@ -91,16 +161,43 @@ function parseMentions(state: StateCore) {
       // remove "@" from preceding token
       precToken.content = precToken.content.slice(0, -1);
 
-      // href must be present, otherwise the isMentionHref test would've failed
-      // oxlint-disable-next-line @typescript-eslint/no-non-null-assertion
+      // href must be present, otherwise the href test would've failed
       const href = openToken.attrs![0][1];
-      const { id, type: mType, modelId: mId } = parseMentionHref(href);
-
       const mentionToken = new state.Token("mention", "", 0);
-      mentionToken.attrSet("id", id);
-      mentionToken.attrSet("type", mType);
-      mentionToken.attrSet("modelId", mId);
+      const isMention = isMentionHref(href);
+      const internal = isMention ? undefined : parseInternalHref(href);
+      const externalUrl =
+        isMention || internal ? undefined : parseExternalHref(href);
+
+      if (internal) {
+        mentionToken.attrSet("id", uuidv4());
+        mentionToken.attrSet("type", internal.type);
+        mentionToken.attrSet("modelId", internal.modelId);
+        if (internal.anchorId) {
+          mentionToken.attrSet("anchorId", internal.anchorId);
+        }
+      } else if (externalUrl) {
+        // External links carry their identity in the href, so the ids are
+        // generated the same way a paste in the editor would. The mention is
+        // generic here and is narrowed to the resource it points at by the
+        // service that recognizes the URL.
+        mentionToken.attrSet("id", uuidv4());
+        mentionToken.attrSet("type", MentionType.URL);
+        mentionToken.attrSet("modelId", uuidv4());
+        mentionToken.attrSet("href", href);
+      } else {
+        const { id, type: mType, modelId: mId } = parseMentionHref(href);
+        mentionToken.attrSet("id", id);
+        mentionToken.attrSet("type", mType);
+        mentionToken.attrSet("modelId", mId);
+      }
+
       mentionToken.content = textToken.content;
+
+      // The link title stores the display, so the URL is not changed.
+      if (openToken.attrGet("title") === MentionDisplay.Card) {
+        mentionToken.attrSet("display", MentionDisplay.Card);
+      }
 
       // "link_open", followed by "text" and "link_close" tokens are coalesced
       // into "mention" token, hence removed
@@ -129,6 +226,6 @@ function parseMentions(state: StateCore) {
 }
 
 export default function mention(md: MarkdownIt) {
-  md.renderer.rules.mention = renderMention;
+  md.renderer.rules.mention = renderMention(md);
   md.core.ruler.after("inline", "mention", parseMentions);
 }

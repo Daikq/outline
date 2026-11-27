@@ -1,8 +1,11 @@
 import { RateLimiterRes } from "rate-limiter-flexible";
+import { DatabaseError } from "sequelize";
 import env from "@server/env";
+import { Collection, Document as DocumentModel } from "@server/models";
 import type { Document, User } from "@server/models";
 import {
   buildAdmin,
+  buildApiKey,
   buildCollection,
   buildDocument,
   buildUser,
@@ -147,7 +150,7 @@ describe("#batch", () => {
     const res = await server.post("/api/batch", user, {
       body: {
         requests: [
-          { method: "stars.create", body: { documentId: documentOne.id } },
+          { method: "documents.nonexistent", body: { id: documentOne.id } },
         ],
       },
     });
@@ -156,6 +159,82 @@ describe("#batch", () => {
     expect(body.data[0].ok).toBe(false);
     expect(body.data[0].status).toEqual(400);
     expect(body.data[0].error).toEqual("invalid_request");
+  });
+
+  it("should dispatch star requests across resources", async () => {
+    const res = await server.post("/api/batch", user, {
+      body: {
+        requests: [
+          { method: "stars.create", body: { documentId: documentOne.id } },
+          {
+            method: "documents.update",
+            body: { id: documentOne.id, title: "Starred" },
+          },
+        ],
+      },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data[0].ok).toBe(true);
+    expect(body.data[0].data.documentId).toEqual(documentOne.id);
+    expect(body.data[1].ok).toBe(true);
+    expect(body.data[1].data.title).toEqual("Starred");
+  });
+
+  it("should dispatch pin requests in a batch", async () => {
+    const admin = await buildAdmin();
+    const doc = await buildDocument({
+      teamId: admin.teamId,
+      userId: admin.id,
+    });
+
+    const res = await server.post("/api/batch", admin, {
+      body: {
+        requests: [{ method: "pins.create", body: { documentId: doc.id } }],
+      },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data[0].ok).toBe(true);
+    expect(body.data[0].data.documentId).toEqual(doc.id);
+  });
+
+  it("should apply document moves in request order", async () => {
+    const [source, destination] = await Promise.all([
+      buildCollection({ userId: user.id, teamId: user.teamId }),
+      buildCollection({ userId: user.id, teamId: user.teamId }),
+    ]);
+    const documents = [];
+    for (let i = 0; i < 6; i++) {
+      documents.push(
+        await buildDocument({
+          userId: user.id,
+          teamId: user.teamId,
+          collectionId: source.id,
+        })
+      );
+    }
+    const ordered = documents.reverse();
+
+    const res = await server.post("/api/batch", user, {
+      body: {
+        requests: ordered.map((document) => ({
+          method: "documents.move",
+          body: { id: document.id, collectionId: destination.id },
+        })),
+      },
+    });
+    const body = await res.json();
+    expect(res.status).toEqual(200);
+    expect(body.data.every((result: { ok: boolean }) => result.ok)).toBe(true);
+
+    const reloaded = await Collection.findByPk(destination.id, {
+      includeDocumentStructure: true,
+      rejectOnEmpty: true,
+    });
+    expect(reloaded.documentStructure?.map((node) => node.id)).toEqual(
+      ordered.map((document) => document.id)
+    );
   });
 
   it("should reject a known endpoint that is not allowlisted", async () => {
@@ -190,6 +269,34 @@ describe("#batch", () => {
     expect(body.data[0].ok).toBe(false);
     expect(body.data[0].status).toEqual(404);
     expect(body.data[0].error).toEqual("not_found");
+  });
+
+  it("should return a request timeout when a sub-request waits too long for a lock", async () => {
+    const parent = Object.assign(
+      new Error("canceling statement due to lock timeout"),
+      { code: "55P03", sql: "" }
+    );
+    vi.spyOn(DocumentModel, "findByPk").mockRejectedValueOnce(
+      new DatabaseError(parent)
+    );
+
+    const res = await server.post("/api/batch", user, {
+      body: {
+        requests: [
+          {
+            method: "documents.update",
+            body: { id: documentOne.id, title: "Updated" },
+          },
+        ],
+      },
+    });
+    const body = await res.json();
+    vi.restoreAllMocks();
+
+    expect(res.status).toEqual(200);
+    expect(body.data[0].ok).toBe(false);
+    expect(body.data[0].status).toEqual(503);
+    expect(body.data[0].error).toEqual("request_timeout");
   });
 
   it("should surface per-request validation errors", async () => {
@@ -268,6 +375,60 @@ describe("#batch", () => {
       expect(res.status).toEqual(200);
       expect(body.data[0].ok).toBe(false);
       expect(body.data[0].status).toEqual(429);
+    });
+  });
+  describe("credentials", () => {
+    it("should reject an API key, as dispatching requires a session", async () => {
+      const apiKey = await buildApiKey({ userId: user.id, scope: ["write"] });
+
+      const res = await server.post("/api/batch", {
+        headers: { authorization: `Bearer ${apiKey.value}` },
+        body: {
+          requests: [
+            {
+              method: "documents.update",
+              body: { id: documentOne.id, title: "x" },
+            },
+          ],
+        },
+      });
+
+      expect(res.status).toEqual(403);
+    });
+
+    it("should ignore a token in a sub-request body", async () => {
+      // A credential for an unrelated workspace, which the parent request has
+      // no access to. The sub-request must run as the parent's credential.
+      const other = await buildUser();
+      const otherDocument = await buildDocument({
+        userId: other.id,
+        teamId: other.teamId,
+      });
+      const otherKey = await buildApiKey({ userId: other.id, scope: ["*"] });
+      const title = otherDocument.title;
+
+      const res = await server.post(`/api/batch`, user, {
+        body: {
+          requests: [
+            {
+              method: "documents.update",
+              body: {
+                id: otherDocument.id,
+                title: "smuggled",
+                token: otherKey.value,
+              },
+            },
+          ],
+        },
+      });
+      const body = await res.json();
+
+      expect(res.status).toEqual(200);
+      expect(body.data[0].ok).toBe(false);
+      expect(body.data[0].status).toEqual(403);
+
+      await otherDocument.reload();
+      expect(otherDocument.title).toEqual(title);
     });
   });
 });

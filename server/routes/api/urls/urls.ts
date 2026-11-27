@@ -1,9 +1,9 @@
 import dns from "node:dns";
-import Router from "koa-router";
+import Router from "@koa/router";
 import { traceFunction } from "@server/logging/tracing";
 import isUUID from "validator/lib/isUUID";
 import { MentionType, UnfurlResourceType } from "@shared/types";
-import { getBaseDomain, parseDomain } from "@shared/utils/domains";
+import { parseDomain } from "@shared/utils/domains";
 import parseDocumentSlug from "@shared/utils/parseDocumentSlug";
 import parseMentionUrl from "@shared/utils/parseMentionUrl";
 import { isInternalUrl, parseShareIdFromUrl } from "@shared/utils/urls";
@@ -31,7 +31,7 @@ import {
 import { getTeamFromContext } from "@server/utils/passport";
 import * as T from "./schema";
 import { MAX_AVATAR_DISPLAY } from "@shared/constants";
-import { Day } from "@shared/utils/time";
+import { Day, Minute } from "@shared/utils/time";
 
 const router = new Router();
 const plugins = PluginManager.getHooks(Hook.UnfurlProvider);
@@ -45,19 +45,23 @@ router.post(
     const { url, documentId } = ctx.input.body;
     const urlObj = new URL(url);
 
+    // A url may point at this installation without matching the default env.URL
+    // when the team is on a custom domain or hosted subdomain.
+    const isTeamUrl =
+      isInternalUrl(url) || !!ctx.state.auth.user?.team.isTeamUrl(url);
+
     // Public share URLs – does not require authentication
-    if (isInternalUrl(url)) {
+    if (isTeamUrl) {
       const shareId = parseShareIdFromUrl(url);
 
       if (shareId) {
         const actor = ctx.state.auth.user;
-        // teamId is only needed when the share identifier is a slug, not a UUID
-        let teamId: string | undefined = actor?.teamId;
-        if (!teamId && !isUUID(shareId)) {
-          const teamFromCtx = await getTeamFromContext(ctx, {
-            includeOAuthState: false,
-          });
-          teamId = teamFromCtx?.id;
+        // teamId is only passed for slugs, so shares of other teams can unfurl
+        let teamId: string | undefined;
+        if (!isUUID(shareId)) {
+          teamId =
+            actor?.teamId ??
+            (await getTeamFromContext(ctx, { includeOAuthState: false }))?.id;
         }
         const previewDocumentId = parseDocumentSlug(url);
         const { share, document } = await loadPublicShare({
@@ -71,11 +75,12 @@ router.post(
           return;
         }
 
+        // The share page signs this document's attachments, so this adds no access.
         ctx.body = await presentUnfurl({
           type: UnfurlResourceType.Document,
           document,
-          viewer: actor,
           anchor: urlObj.hash,
+          signedUrls: true,
           url: `${share.canonicalUrl}/doc/${document.url.replace("/doc/", "")}${urlObj.hash}`,
         });
         return;
@@ -117,7 +122,11 @@ router.post(
             user,
             document,
           },
-          { includeEmail: !!can(actor, "readEmail", user) }
+          {
+            includeEmail: !!can(actor, "readEmail", user),
+            includeLastViewed:
+              document.insightsEnabled && !!can(actor, "listViews", document),
+          }
         );
       } else if (mentionType === MentionType.Group) {
         const [group, document] = await Promise.all([
@@ -159,7 +168,7 @@ router.post(
     }
 
     // Internal resources
-    if (isInternalUrl(url) || parseDomain(url).host === actor.team.domain) {
+    if (isTeamUrl) {
       const previewDocumentId = parseDocumentSlug(url);
       if (previewDocumentId) {
         const document = await Document.findByPk(previewDocumentId, {
@@ -183,10 +192,19 @@ router.post(
       return;
     }
 
-    // External resources
+    // External resources are unfurled with workspace credentials
+    if (actor.isGuest) {
+      ctx.response.status = 204;
+      return;
+    }
+
     // Use getDataOrSet which handles distributed locking to prevent thundering herd
     // when multiple clients request the same URL simultaneously
-    const cacheKey = RedisPrefixHelper.getUnfurlKey(actor.teamId, url);
+    const cacheKey = RedisPrefixHelper.getUnfurlKey(
+      actor.teamId,
+      actor.id,
+      url
+    );
     const defaultCacheExpiry = 3600;
 
     const unfurlResult = await CacheHelper.getDataOrSet<
@@ -206,7 +224,14 @@ router.post(
           })(() => plugin.value.unfurl(url, actor))();
           if (unfurl) {
             if ("error" in unfurl) {
-              return { data: { error: true as const }, expiry: 60 };
+              return {
+                data: { error: true as const },
+                expiry:
+                  "cacheExpiry" in unfurl &&
+                  typeof unfurl.cacheExpiry === "number"
+                    ? unfurl.cacheExpiry
+                    : Minute.seconds,
+              };
             }
             return {
               data: unfurl as Unfurl,
@@ -287,14 +312,13 @@ router.post(
       throw ValidationError("Invalid domain");
     }
 
-    if (addresses.length === 0) {
+    const address = addresses[0];
+    if (!address) {
       throw ValidationError("No CNAME record found");
     }
 
-    const address = addresses[0];
-    const likelyValid = address.endsWith(getBaseDomain());
-
-    if (!likelyValid) {
+    // the record must point at the base domain, or a subdomain of it
+    if (parseDomain(address).custom) {
       throw ValidationError("CNAME is not configured correctly");
     }
 

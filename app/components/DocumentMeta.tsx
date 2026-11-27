@@ -5,26 +5,41 @@ import * as React from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import styled from "styled-components";
-import { s, ellipsis } from "@shared/styles";
+import { ellipsis } from "@shared/styles";
 import type Document from "~/models/Document";
 import type Revision from "~/models/Revision";
 import DocumentBreadcrumb from "~/components/DocumentBreadcrumb";
 import DocumentTasks from "~/components/DocumentTasks";
 import Flex from "~/components/Flex";
+import { MetaButton, Separator, metaStyles } from "~/components/HeaderMeta";
 import Time from "~/components/Time";
+import useClickIntent from "~/hooks/useClickIntent";
 import useCurrentUser from "~/hooks/useCurrentUser";
 import useStores from "~/hooks/useStores";
 
 type Props = {
+  /** Additional content appended to the end of the meta. */
   children?: React.ReactNode;
+  /** Show the collection that the document belongs to. */
   showCollection?: boolean;
+  /** Show the published time, even when the document has since been updated. */
   showPublished?: boolean;
+  /** Show when the current user last viewed the document. */
   showLastViewed?: boolean;
+  /** Show the number of documents nested under this one. */
   showParentDocuments?: boolean;
+  /** The document to display meta information for. */
   document: Document;
+  /** A revision of the document, when displaying meta for a point in history. */
   revision?: Revision;
+  /** Replace the current history entry instead of pushing a new one when `to` is set. */
   replace?: boolean;
+  /** Destination to link the meta content to. */
   to?: LocationDescriptor;
+  /** Called when the meta content is clicked, renders it as a button. Takes precedence over `to`. */
+  onClick?: () => void;
+  /** Called when the user is likely to click the meta content, used to preload. */
+  onClickIntent?: () => void;
 };
 
 const DocumentMeta: React.FC<Props> = ({
@@ -37,9 +52,16 @@ const DocumentMeta: React.FC<Props> = ({
   children,
   replace,
   to,
+  onClick,
+  onClickIntent,
   ...rest
 }: Props) => {
   const { t } = useTranslation();
+  const {
+    ref: intentRef,
+    handleMouseEnter,
+    handleMouseLeave,
+  } = useClickIntent(onClickIntent, { predict: !!onClickIntent });
   const { collections } = useStores();
   const user = useCurrentUser();
   const {
@@ -73,16 +95,20 @@ const DocumentMeta: React.FC<Props> = ({
       <span>
         {revision.createdBy?.id === user.id
           ? t("You updated")
-          : t("{{ userName }} updated", { userName })}{" "}
+          : t("{{ userName }} updated", {
+              userName: revision.createdBy?.name ?? t("Unknown"),
+            })}{" "}
         <Time dateTime={revision.createdAt} addSuffix />
       </span>
     );
   } else if (deletedAt) {
     content = (
       <span>
-        {lastUpdatedByCurrentUser
+        {document.deletedBy?.id === user.id
           ? t("You deleted")
-          : t("{{ userName }} deleted", { userName })}{" "}
+          : t("{{ userName }} deleted", {
+              userName: document.deletedBy?.name ?? t("Unknown"),
+            })}{" "}
         <Time dateTime={deletedAt} addSuffix />
       </span>
     );
@@ -176,8 +202,23 @@ const DocumentMeta: React.FC<Props> = ({
 
   return (
     <Container align="center" $rtl={document.dir === "rtl"} {...rest} dir="ltr">
-      {to ? (
-        <Link to={to} replace={replace}>
+      {onClick ? (
+        <MetaButton
+          ref={intentRef}
+          onClick={onClick}
+          onMouseEnter={handleMouseEnter}
+          onMouseLeave={handleMouseLeave}
+        >
+          {content}
+        </MetaButton>
+      ) : to ? (
+        <Link
+          ref={intentRef}
+          to={to}
+          replace={replace}
+          onMouseEnter={handleMouseEnter}
+          onMouseLeave={handleMouseLeave}
+        >
           {content}
         </Link>
       ) : (
@@ -212,25 +253,12 @@ const DocumentMeta: React.FC<Props> = ({
   );
 };
 
-export const Separator = styled.span`
-  padding: 0 0.4em;
-
-  &::after {
-    content: "•";
-  }
-`;
-
 const Strong = styled.strong`
   font-weight: 550;
 `;
 
 const Container = styled(Flex)<{ $rtl?: boolean }>`
-  justify-content: ${(props) => (props.$rtl ? "flex-end" : "flex-start")};
-  color: ${s("textTertiary")};
-  font-size: 13px;
-  white-space: nowrap;
-  overflow: hidden;
-  min-width: 0;
+  ${metaStyles}
 `;
 
 const Viewed = styled.span`

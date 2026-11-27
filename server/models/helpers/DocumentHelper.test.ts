@@ -2,11 +2,16 @@ import Revision from "@server/models/Revision";
 import { buildCollection, buildDocument } from "@server/test/factories";
 import { ChangesetHelper } from "@shared/editor/lib/ChangesetHelper";
 import { EditorStyleHelper } from "@shared/editor/styles/EditorStyleHelper";
+import type { ProsemirrorData } from "@shared/types";
+import { HeadingPrefixStyle, TextEditMode } from "@shared/types";
 import { DocumentHelper } from "./DocumentHelper";
+import { ProsemirrorHelper } from "./ProsemirrorHelper";
 
 describe("DocumentHelper", () => {
   beforeAll(() => {
-    vi.useFakeTimers();
+    // Fake only Date (for a deterministic system time); leave real timers so
+    // toHTML's React effect flush, which awaits setTimeout, is not deadlocked.
+    vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(Date.parse("2021-01-01T00:00:00.000Z"));
   });
 
@@ -80,11 +85,95 @@ describe("DocumentHelper", () => {
     });
   });
 
+  describe("toProsemirror", () => {
+    const linkContent = () => ({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text: "link",
+              marks: [{ type: "link", attrs: { href: "/doc/internal-123" } }],
+            },
+          ],
+        },
+      ],
+    });
+
+    it("should memoize the node for the same content", async () => {
+      const document = await buildDocument({ content: linkContent() });
+      const node = DocumentHelper.toProsemirror(document);
+
+      expect(DocumentHelper.toProsemirror(document)).toBe(node);
+    });
+
+    it("should parse again when the content is replaced", async () => {
+      const document = await buildDocument({ content: linkContent() });
+      const node = DocumentHelper.toProsemirror(document);
+      document.content = linkContent();
+
+      expect(DocumentHelper.toProsemirror(document)).not.toBe(node);
+    });
+
+    it("should not be changed by transforms of its JSON", async () => {
+      const document = await buildDocument({ content: linkContent() });
+      const node = DocumentHelper.toProsemirror(document);
+
+      ProsemirrorHelper.replaceInternalUrls(node, "/s/share-123");
+      ProsemirrorHelper.replaceDocumentReferences(
+        node,
+        new Map([["internal-123", { id: "other", path: "/doc/other" }]])
+      );
+
+      const text =
+        DocumentHelper.toProsemirror(document).firstChild?.firstChild;
+      expect(text?.marks[0].attrs.href).toBe("/doc/internal-123");
+    });
+  });
+
   describe("toJSON", () => {
     it("should return content directly if no transformation required", async () => {
       const document = await buildDocument();
       const result = await DocumentHelper.toJSON(document);
       expect(result === document.content).toBe(true);
+    });
+
+    it("should remove marks and replace internal urls together", async () => {
+      const document = await buildDocument({
+        text: "link",
+        content: {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                {
+                  type: "text",
+                  text: "link",
+                  marks: [
+                    {
+                      type: "comment",
+                      attrs: { id: "comment-123", userId: "user-123" },
+                    },
+                    { type: "link", attrs: { href: "/doc/internal-123" } },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      });
+
+      const result = await DocumentHelper.toJSON(document, {
+        removeMarks: ["comment"],
+        internalUrlBase: "/s/share-123",
+      });
+
+      const marks = result.content?.[0].content?.[0].marks;
+      expect(marks?.map((mark) => mark.type)).toEqual(["link"]);
+      expect(marks?.[0].attrs?.href).toBe("/s/share-123/doc/internal-123");
     });
   });
 
@@ -143,6 +232,52 @@ describe("DocumentHelper", () => {
       expect(result).not.toContain("katex.min.css");
     });
 
+    it("should number headings according to the document preference", async () => {
+      const document = await buildDocument({
+        text: "# One\n\n## Two\n\n# Three",
+        preferences: { headingPrefix: HeadingPrefixStyle.Numeric },
+      });
+      const result = await DocumentHelper.toHTML(document, {
+        includeTitle: false,
+        includeStyles: false,
+      });
+
+      expect(result).toContain('data-heading-prefix="1."');
+      expect(result).toContain('data-heading-prefix="1.1"');
+      expect(result).toContain('data-heading-prefix="2."');
+    });
+
+    it("should not number headings without the document preference", async () => {
+      const document = await buildDocument({
+        text: "# One\n\n## Two",
+      });
+      const result = await DocumentHelper.toHTML(document, {
+        includeTitle: false,
+        includeStyles: false,
+      });
+
+      expect(result).not.toContain("data-heading-prefix");
+    });
+
+    it("should number headings of a revision from its document", async () => {
+      const document = await buildDocument({
+        text: "# One\n\n## Two",
+        preferences: { headingPrefix: HeadingPrefixStyle.Numeric },
+      });
+      const revision = new Revision({
+        documentId: document.id,
+        title: document.title,
+        text: document.text,
+      });
+      const result = await DocumentHelper.toHTML(revision, {
+        includeTitle: false,
+        includeStyles: false,
+      });
+
+      expect(result).toContain('data-heading-prefix="1."');
+      expect(result).toContain('data-heading-prefix="1.1"');
+    });
+
     it("should render diff classes when changes provided", async () => {
       const doc1 = await buildDocument({ text: "Hello world" });
       const doc2 = await buildDocument({ text: "Hello modified world" });
@@ -160,6 +295,123 @@ describe("DocumentHelper", () => {
         changes: changeset!.changes,
       });
 
+      expect(result).toContain(EditorStyleHelper.diffInsertion);
+    });
+
+    it("should render a notice through its React component with icon", async () => {
+      const document = await buildDocument({
+        text: ":::info\nHeads up\n:::",
+      });
+      const result = await DocumentHelper.toHTML(document, {
+        includeTitle: false,
+        includeStyles: false,
+      });
+
+      // Rendered via the React component NodeView, not the plain toDOM spec.
+      expect(result).toContain("component-container_notice");
+      // The icon moved into the React component (#13109); it must reappear.
+      expect(result).toMatch(/class="icon"[^>]*>\s*<svg/);
+      // The content hole is preserved and holds the child text.
+      expect(result).toMatch(/class="content"[\s\S]*Heads up/);
+    });
+
+    it("should render an embed through its React component as an iframe", async () => {
+      const document = await buildDocument({
+        content: {
+          type: "doc",
+          content: [
+            {
+              type: "embed",
+              attrs: {
+                href: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+              },
+            },
+          ],
+        },
+      });
+      const result = await DocumentHelper.toHTML(document, {
+        includeTitle: false,
+        includeStyles: false,
+      });
+
+      expect(result).toContain("<iframe");
+      expect(result).toContain("youtube.com/embed/dQw4w9WgXcQ");
+    });
+
+    it("should render mentions with toDOM", async () => {
+      const document = await buildDocument({
+        text: `@[Alan Kay](mention://2767ba0e-ac5c-4533-b9cf-4f5fc456600e/user/34095ac1-c808-45c0-8c6e-6c554497de64)`,
+      });
+
+      const result = await DocumentHelper.toHTML(document, {
+        includeTitle: false,
+        includeStyles: false,
+      });
+
+      // Mention's component depends on stores/router, so it opts out of
+      // component rendering and emits its toDOM markup directly.
+      expect(result).toContain('data-type="user"');
+      expect(result).toContain("Alan Kay");
+      expect(result).not.toContain("component-mention");
+    });
+
+    it("should include component styles unless styles are disabled", async () => {
+      const document = await buildDocument({
+        text: ":::info\nStyled\n:::",
+      });
+
+      const withStyles = await DocumentHelper.toHTML(document, {
+        includeTitle: false,
+      });
+      expect(withStyles).toMatch(/<style[^>]*data-styled/);
+
+      const withoutStyles = await DocumentHelper.toHTML(document, {
+        includeTitle: false,
+        includeStyles: false,
+      });
+      expect(withoutStyles).not.toContain("data-styled");
+    });
+
+    it("should isolate concurrent exports", async () => {
+      const first = await buildDocument({ text: "First unique alpha content" });
+      const second = await buildDocument({
+        text: "Second unique beta content",
+      });
+
+      const [firstResult, secondResult] = await Promise.all([
+        DocumentHelper.toHTML(first, {
+          includeTitle: false,
+          includeStyles: false,
+        }),
+        DocumentHelper.toHTML(second, {
+          includeTitle: false,
+          includeStyles: false,
+        }),
+      ]);
+
+      expect(firstResult).toContain("First unique alpha content");
+      expect(firstResult).not.toContain("beta");
+      expect(secondResult).toContain("Second unique beta content");
+      expect(secondResult).not.toContain("alpha");
+    });
+
+    it("should render diff decorations on component nodes", async () => {
+      const doc1 = await buildDocument({ text: ":::info\nHello\n:::" });
+      const doc2 = await buildDocument({ text: ":::info\nHello world\n:::" });
+
+      const changeset = ChangesetHelper.getChangeset(
+        doc2.content,
+        doc1.content
+      );
+      expect(changeset).not.toBeNull();
+
+      const result = await DocumentHelper.toHTML(doc2, {
+        includeTitle: false,
+        includeStyles: false,
+        changes: changeset!.changes,
+      });
+
+      expect(result).toContain("component-container_notice");
       expect(result).toContain(EditorStyleHelper.diffInsertion);
     });
   });
@@ -180,6 +432,188 @@ describe("DocumentHelper", () => {
       });
 
       expect(result).toContain(EditorStyleHelper.diffInsertion);
+    });
+  });
+
+  describe("toMarkdownDiff", () => {
+    it("should return unified diff hunks of the markdown", async () => {
+      const before = await buildDocument({
+        text: "Intro\n\n- [ ] Task one\n- [ ] Task two\n\nOutro",
+      });
+      const after = await buildDocument({
+        text: "Intro\n\n- [x] Task one\n- [ ] Task two\n- [ ] Task three\n\nOutro",
+      });
+
+      const result = DocumentHelper.toMarkdownDiff(before, after);
+
+      expect(result).toEqual(
+        [
+          "@@ -1,6 +1,7 @@",
+          " Intro",
+          " ",
+          "-- [ ] Task one",
+          "+- [x] Task one",
+          " - [ ] Task two",
+          "+- [ ] Task three",
+          " ",
+          " Outro",
+        ].join("\n")
+      );
+    });
+
+    it("should limit the context around each change", async () => {
+      const lines = Array.from({ length: 20 }, (_, i) => `Line ${i}`);
+      const before = await buildDocument({ text: lines.join("\n\n") });
+      const after = await buildDocument({
+        text: lines.map((l, i) => (i === 10 ? "Changed" : l)).join("\n\n"),
+      });
+
+      const result = DocumentHelper.toMarkdownDiff(before, after, {
+        context: 1,
+      });
+
+      expect(result).toEqual(
+        ["@@ -20,3 +20,3 @@", " ", "-Line 10", "+Changed", " "].join("\n")
+      );
+    });
+
+    it("should treat a null before document as empty", async () => {
+      const after = await buildDocument({ text: "Hello" });
+
+      const result = DocumentHelper.toMarkdownDiff(null, after);
+
+      expect(result).toEqual(["@@ -0,0 +1,1 @@", "+Hello"].join("\n"));
+    });
+
+    it("should return an empty string when nothing changed", async () => {
+      const before = await buildDocument({ text: "Same" });
+      const after = await buildDocument({ text: "Same" });
+
+      expect(DocumentHelper.toMarkdownDiff(before, after)).toEqual("");
+    });
+
+    it("should keep the raw serializer output that patch edits search", async () => {
+      const before = await buildDocument({ text: "One\n\n\\\n\nTwo" });
+      const after = await buildDocument({ text: "One\n\n\\\n\nThree" });
+
+      const result = DocumentHelper.toMarkdownDiff(before, after);
+
+      expect(result).toEqual(
+        ["@@ -2,3 +2,3 @@", " ", " \\", "-Two", "+Three"].join("\n")
+      );
+
+      // Context and added lines together are a valid patch target.
+      const findText = (result ?? "")
+        .split("\n")
+        .filter((line) => line.startsWith(" ") || line.startsWith("+"))
+        .map((line) => line.slice(1))
+        .join("\n");
+      const patched = DocumentHelper.applyMarkdownToDocument(
+        after,
+        "\n\\\nFour",
+        TextEditMode.Patch,
+        findText
+      );
+      expect(await DocumentHelper.toMarkdown(patched)).toContain("Four");
+    });
+
+    it("should return undefined when the diff does not complete in time", async () => {
+      const lines = Array.from({ length: 100 }, (_, i) => `Line ${i}`);
+      const before = await buildDocument({ text: lines.join("\n\n") });
+      const after = await buildDocument({
+        text: [...lines].reverse().join("\n\n"),
+      });
+
+      expect(
+        DocumentHelper.toMarkdownDiff(before, after, { timeout: 0 })
+      ).toBeUndefined();
+      expect(DocumentHelper.toMarkdownDiff(before, after)).toContain("+Line 0");
+    });
+  });
+
+  describe("applyMarkdownToDocument", () => {
+    it("should keep mention cards when the whole document is replaced", async () => {
+      const modelId = "6f4e9a32-5b1c-4d2e-9f3a-8b7c6d5e4f30";
+      const mention = (attrs: Record<string, string>) => ({
+        type: "paragraph",
+        content: [
+          {
+            type: "mention",
+            attrs: {
+              id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+              modelId,
+              display: "card",
+              ...attrs,
+            },
+          },
+        ],
+      });
+      const document = await buildDocument({
+        content: {
+          type: "doc",
+          content: [
+            mention({
+              type: "url",
+              label: "Example",
+              href: "https://example.com/a?b=c",
+            }),
+            mention({ type: "document", label: "Roadmap" }),
+            mention({ type: "collection", label: "Product" }),
+          ],
+        },
+      });
+
+      const markdown = await DocumentHelper.toMarkdown(document, {
+        includeTitle: false,
+      });
+      const result = DocumentHelper.applyMarkdownToDocument(
+        document,
+        markdown,
+        TextEditMode.Replace
+      );
+
+      const mentions: Array<Record<string, unknown>> = [];
+      DocumentHelper.toProsemirror(result).descendants((node) => {
+        if (node.type.name === "mention") {
+          mentions.push(node.attrs);
+        }
+      });
+      expect(mentions[0].href).toBe("https://example.com/a?b=c");
+      expect(mentions.map((attrs) => [attrs.type, attrs.display])).toEqual([
+        ["url", "card"],
+        ["document", "card"],
+        ["collection", "card"],
+      ]);
+    });
+
+    it("should merge prepended text into the first paragraph", async () => {
+      const document = await buildDocument({ text: "Existing" });
+      const result = DocumentHelper.applyMarkdownToDocument(
+        document,
+        "x",
+        TextEditMode.Prepend
+      );
+      expect(result.text).toBe("xExisting");
+    });
+
+    it("should merge prepended text that ends with spaces", async () => {
+      const document = await buildDocument({ text: "Existing" });
+      const result = DocumentHelper.applyMarkdownToDocument(
+        document,
+        "x  ",
+        TextEditMode.Prepend
+      );
+      expect(result.text).toBe("xExisting");
+    });
+
+    it("should not merge prepended text when trailing whitespace has a newline", async () => {
+      const document = await buildDocument({ text: "Existing" });
+      const result = DocumentHelper.applyMarkdownToDocument(
+        document,
+        "x \n ",
+        TextEditMode.Prepend
+      );
+      expect(result.text).toBe("x\n\nExisting");
     });
   });
 
@@ -210,151 +644,6 @@ More text
       expect(result[1].id).toBe("34095ac1-c808-45c0-8c6e-6c554497de64");
       expect(result[0].modelId).toBe("34095ac1-c808-45c0-8c6e-6c554497de64");
       expect(result[1].modelId).toBe("2767ba0e-ac5c-4533-b9cf-4f5fc456600e");
-    });
-  });
-
-  describe("toEmailDiff", () => {
-    it("should render a compact diff", async () => {
-      const before = new Revision({
-        title: "Title",
-        text: `
-This is a test paragraph
-
-- list item 1
-- list item 2
-
-:::info
-Content in an info block
-:::
-
-!!This is a placeholder!!
-
-==this is a highlight==
-
-- [ ] checklist item 1
-- [ ] checklist item 2
-- [x] checklist item 3
-
-same on both sides
-
-same on both sides
-
-same on both sides`,
-      });
-
-      const after = new Revision({
-        title: "Title",
-        text: `
-This is a test paragraph
-
-A new paragraph
-
-- list item 1
-- list item 2
-
-This is a new paragraph.
-
-!!This is a placeholder!!
-
-==this is a highlight==
-
-- [x] checklist item 1
-- [x] checklist item 2
-- [ ] checklist item 3
-- [ ] checklist item 4
-- [x] checklist item 5
-
-same on both sides
-
-same on both sides
-
-same on both sides`,
-      });
-
-      const html = await DocumentHelper.toEmailDiff(before, after);
-
-      // marks breaks in diff
-      expect(html).toContain("diff-context-break");
-
-      // changed list
-      expect(html).toContain("checklist item 1");
-      expect(html).toContain("checklist item 5");
-
-      // added
-      expect(html).toContain("A new paragraph");
-
-      // Retained for context above added paragraph
-      expect(html).toContain("This is a test paragraph");
-
-      // removed
-      expect(html).toContain("Content in an info block");
-
-      // unchanged
-      expect(html).not.toContain("same on both sides");
-      expect(html).not.toContain("this is a highlight");
-    });
-
-    it("should render diff for mark changes", async () => {
-      const before = new Revision({
-        title: "Title",
-        text: `
-This is a test paragraph`,
-      });
-
-      const after = new Revision({
-        title: "Title",
-        text: `
-This is a [test paragraph](https://example.net)`,
-      });
-
-      const html = await DocumentHelper.toEmailDiff(before, after);
-      expect(html).toBeDefined();
-    });
-
-    it("should return undefined if no diff is detected", async () => {
-      const before = new Revision({
-        title: "Title",
-        text: "Same text",
-      });
-
-      const after = new Revision({
-        title: "Title",
-        text: "Same text",
-      });
-
-      const html = await DocumentHelper.toEmailDiff(before, after);
-      expect(html).toBeUndefined();
-    });
-
-    it("should trim table rows to show minimal diff including header", async () => {
-      const before = new Revision({
-        title: "Title",
-        text: `
-| Syntax      | Description |
-| ----------- | ----------- |
-| Header      | Title       |
-| Paragraph   | Text        |
-| Content     | Another     |
-| More        | Content     |
-| Long        | Table       |`,
-      });
-
-      const after = new Revision({
-        title: "Title",
-        text: `
-| Syntax      | Description |
-| ----------- | ----------- |
-| Header      | Title       |
-| Paragraph   | Text        |
-| Content     | Changed     |
-| More        | Content     |
-| Long        | Table       |`,
-      });
-
-      const html = await DocumentHelper.toEmailDiff(before, after);
-
-      expect(html).toContain("Changed");
-      expect(html).not.toContain("Long");
     });
   });
 
@@ -1025,6 +1314,47 @@ In a cell
     });
   });
 
+  describe("getPreviewImage", () => {
+    const image = (src: string, width?: number, height?: number) => ({
+      type: "paragraph",
+      content: [{ type: "image", attrs: { src, alt: "", width, height } }],
+    });
+
+    it("returns the first image larger than the minimum size", () => {
+      const data: ProsemirrorData = {
+        type: "doc",
+        content: [
+          image("/icon.png", 32, 32),
+          image("/narrow.png", 400, 80),
+          image("/large.png", 800, 600),
+          image("/second.png", 800, 600),
+        ],
+      };
+      expect(DocumentHelper.getPreviewImage(data)).toBe("/large.png");
+    });
+
+    it("skips images without a stored size", () => {
+      const data: ProsemirrorData = {
+        type: "doc",
+        content: [image("/unknown.png")],
+      };
+      expect(DocumentHelper.getPreviewImage(data)).toBeUndefined();
+    });
+
+    it("finds images nested in other blocks", () => {
+      const data: ProsemirrorData = {
+        type: "doc",
+        content: [
+          {
+            type: "blockquote",
+            content: [image("/quoted.png", 200, 200)],
+          },
+        ],
+      };
+      expect(DocumentHelper.getPreviewImage(data)).toBe("/quoted.png");
+    });
+  });
+
   describe("getAnchorContent", () => {
     it("should return the section content for a matching heading anchor", async () => {
       const document = await buildDocument({
@@ -1118,6 +1448,54 @@ Second notes.`
       );
     });
 
+    it("should resolve anchors for a heading that ends in a number", async () => {
+      const document = await buildDocument({
+        text: `## Setup
+
+First setup.
+
+## Setup
+
+Second setup.
+
+## Setup 1
+
+Third setup.`,
+      });
+
+      expect(DocumentHelper.getAnchorContent(document, "h-setup-1")).toBe(
+        `## Setup
+
+Second setup.`
+      );
+      expect(DocumentHelper.getAnchorContent(document, "h-setup-1-1")).toBe(
+        `## Setup 1
+
+Third setup.`
+      );
+    });
+
+    it("should count nested headings when numbering duplicates", async () => {
+      const document = await buildDocument({
+        text: `> ## Notes
+>
+> Quoted notes.
+
+## Notes
+
+Top-level notes.`,
+      });
+
+      expect(
+        DocumentHelper.getAnchorContent(document, "h-notes")
+      ).toBeUndefined();
+      expect(DocumentHelper.getAnchorContent(document, "h-notes-1")).toBe(
+        `## Notes
+
+Top-level notes.`
+      );
+    });
+
     it("should return undefined when no heading matches", async () => {
       const document = await buildDocument({
         text: `## Installation
@@ -1129,6 +1507,116 @@ Install instructions here.`,
         DocumentHelper.getAnchorContent(document, "h-missing")
       ).toBeUndefined();
       expect(DocumentHelper.getAnchorContent(document, "")).toBeUndefined();
+    });
+  });
+
+  describe("isContentEqual", () => {
+    const paragraph = (text: string, marks?: ProsemirrorData["marks"]) => ({
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text, marks }] },
+      ],
+    });
+    const comment = {
+      type: "comment",
+      attrs: { id: "comment-id", userId: "user-id" },
+    };
+
+    it("should return true for identical content", async () => {
+      const document = await buildDocument({ content: paragraph("Hello") });
+      const revision = Revision.buildFromDocument(document);
+
+      expect(DocumentHelper.isContentEqual(document, revision)).toBe(true);
+    });
+
+    it("should return false when marks differ and none are ignored", async () => {
+      const document = await buildDocument({ content: paragraph("Hello") });
+      const revision = Revision.buildFromDocument(document);
+      document.content = paragraph("Hello", [comment]);
+
+      expect(DocumentHelper.isContentEqual(document, revision)).toBe(false);
+    });
+
+    it("should return true when only ignored marks differ", async () => {
+      const document = await buildDocument({ content: paragraph("Hello") });
+      const revision = Revision.buildFromDocument(document);
+      document.content = paragraph("Hello", [comment]);
+
+      expect(
+        DocumentHelper.isContentEqual(document, revision, {
+          ignoreMarks: ["comment"],
+        })
+      ).toBe(true);
+    });
+
+    it("should return false when the text differs", async () => {
+      const document = await buildDocument({ content: paragraph("Hello") });
+      const revision = Revision.buildFromDocument(document);
+      document.content = paragraph("Hello world", [comment]);
+
+      expect(
+        DocumentHelper.isContentEqual(document, revision, {
+          ignoreMarks: ["comment"],
+        })
+      ).toBe(false);
+    });
+
+    it("should return true when a comment covers part of a text node", async () => {
+      const document = await buildDocument({
+        content: paragraph("Hello world"),
+      });
+      const revision = Revision.buildFromDocument(document);
+      document.content = {
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "Hello " },
+              { type: "text", text: "world", marks: [comment] },
+            ],
+          },
+        ],
+      };
+
+      expect(
+        DocumentHelper.isContentEqual(document, revision, {
+          ignoreMarks: ["comment"],
+        })
+      ).toBe(true);
+    });
+
+    it("should return true when only an image comment differs", async () => {
+      const image = (marks?: ProsemirrorData["marks"]) => ({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "image",
+                attrs: { src: "https://example.com/image.png", marks },
+              },
+            ],
+          },
+        ],
+      });
+      const document = await buildDocument({ content: image() });
+      const revision = Revision.buildFromDocument(document);
+      document.content = image([comment]);
+
+      expect(
+        DocumentHelper.isContentEqual(document, revision, {
+          ignoreMarks: ["comment"],
+        })
+      ).toBe(true);
+
+      document.content = image([]);
+      expect(
+        DocumentHelper.isContentEqual(document, revision, {
+          ignoreMarks: ["comment"],
+        })
+      ).toBe(true);
     });
   });
 });

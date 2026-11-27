@@ -1,19 +1,21 @@
 import { observer } from "mobx-react";
 import * as React from "react";
 import { mergeRefs } from "react-merge-refs";
-import { useLocation } from "react-router-dom";
-import styled, { css, useTheme } from "styled-components";
-import breakpoint from "styled-components-breakpoint";
+import { useHistory } from "react-router-dom";
+import styled, { ThemeProvider, useTheme } from "styled-components";
+import { breakpoint } from "@shared/styles/breakpoint";
 import { depths, s } from "@shared/styles";
 import { Avatar } from "~/components/Avatar";
 import Flex from "~/components/Flex";
 import useCurrentUser from "~/hooks/useCurrentUser";
+import useEventListener from "~/hooks/useEventListener";
 import useMobile from "~/hooks/useMobile";
-import usePrevious from "~/hooks/usePrevious";
+import { useResizeHandle } from "~/hooks/useResizeHandle";
 import useStores from "~/hooks/useStores";
+import { useSwipeToDismiss } from "~/hooks/useSwipeToDismiss";
 import AccountMenu from "~/menus/AccountMenu";
 import { fadeOnDesktopBackgrounded } from "~/styles";
-import { fadeIn } from "~/styles/animations";
+import { drawerTransition } from "~/styles/animations";
 import Desktop from "~/utils/Desktop";
 import NotificationIcon from "../Notifications/NotificationIcon";
 import NotificationsPopover from "../Notifications/NotificationsPopover";
@@ -31,47 +33,56 @@ type Props = {
   hidden?: boolean;
   /** Whether the sidebar can be collapsed, defaults to true. */
   canCollapse?: boolean;
+  /** Whether to show the account menu for the signed-in user, defaults to true. */
+  showAccountMenu?: boolean;
   /** CSS class name(s) to apply to the sidebar container. */
   className?: string;
   /** Content to render inside the sidebar. */
   children: React.ReactNode;
+  /** Ref to the sidebar container. */
+  ref?: React.Ref<HTMLDivElement>;
 };
 
-const Sidebar = React.forwardRef<HTMLDivElement, Props>(function Sidebar_(
-  { children, hidden = false, canCollapse = true, className }: Props,
-  ref: React.RefObject<HTMLDivElement>
-) {
+function Sidebar({
+  children,
+  hidden = false,
+  canCollapse = true,
+  showAccountMenu = true,
+  className,
+  ref,
+}: Props) {
   const [isCollapsing, setCollapsing] = React.useState(false);
   const { t } = useTranslation();
   const theme = useTheme();
   const { ui } = useStores();
-  const location = useLocation();
-  const previousLocation = usePrevious(location);
+  const history = useHistory();
   const user = useCurrentUser({ rejectOnEmpty: false });
   const isMobile = useMobile();
   const width = ui.sidebarWidth;
-  const collapsed = ui.sidebarIsClosed && canCollapse;
+  const sidebarIsClosed = ui.sidebarIsClosed;
+  const collapsed = sidebarIsClosed && canCollapse;
   const maxWidth = theme.sidebarMaxWidth;
-  const minWidth = theme.sidebarMinWidth + 16; // padding
+  const minWidth = theme.sidebarResizeMinWidth;
   const direction = useDirection();
 
   const [offset, setOffset] = React.useState(0);
   const [isHovering, setHovering] = React.useState(false);
   const [isAnimating, setAnimating] = React.useState(false);
-  const [isResizing, setResizing] = React.useState(false);
   const [hasPointerMoved, setPointerMoved] = React.useState(false);
   const isSmallerThanMinimum = width < minWidth;
   const hoverTimeoutRef = React.useRef<NodeJS.Timeout | null>(null);
   const internalRef = React.useRef<HTMLDivElement | null>(null);
+  const backdropRef = React.useRef<HTMLAnchorElement | null>(null);
   const mergedRef = React.useMemo(() => mergeRefs([internalRef, ref]), [ref]);
 
-  const handleDrag = React.useCallback(
-    (event: MouseEvent) => {
-      // suppresses text selection
-      event.preventDefault();
-      const rawWidth =
-        direction === "rtl" ? offset - event.pageX : event.pageX - offset;
-      const newWidth = Math.min(rawWidth, maxWidth);
+  const measure = React.useCallback(
+    (event: MouseEvent) =>
+      direction === "rtl" ? offset - event.pageX : event.pageX - offset,
+    [offset, direction]
+  );
+
+  const handleResize = React.useCallback(
+    (newWidth: number) => {
       const isSmallerThanCollapsePoint = newWidth < minWidth / 2;
 
       if (canCollapse) {
@@ -84,12 +95,10 @@ const Sidebar = React.forwardRef<HTMLDivElement, Props>(function Sidebar_(
         ui.set({ sidebarWidth: Math.max(newWidth, minWidth) });
       }
     },
-    [ui, theme, offset, minWidth, maxWidth, direction, canCollapse]
+    [ui, theme, minWidth, canCollapse]
   );
 
-  const handleStopDrag = React.useCallback(() => {
-    setResizing(false);
-
+  const handleResizeEnd = React.useCallback(() => {
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
@@ -105,17 +114,26 @@ const Sidebar = React.forwardRef<HTMLDivElement, Props>(function Sidebar_(
         ui.set({ sidebarWidth: minWidth });
         setAnimating(true);
       }
-    } else {
-      ui.set({ sidebarWidth: width });
+    } else if (width > maxWidth) {
+      ui.set({ sidebarWidth: maxWidth });
+      setAnimating(true);
     }
-  }, [ui, isSmallerThanMinimum, minWidth, width, canCollapse]);
+  }, [ui, isSmallerThanMinimum, minWidth, maxWidth, width, canCollapse]);
+
+  // The lower bound is the collapse gesture rather than a stop, so only the maximum is stretchable.
+  const { isResizing, startResize } = useResizeHandle({
+    measure,
+    onResize: handleResize,
+    onResizeEnd: handleResizeEnd,
+    max: maxWidth,
+  });
 
   const handleBlur = React.useCallback(() => {
     setHovering(false);
   }, []);
 
   const handleMouseDown = React.useCallback(
-    (event) => {
+    (event: React.MouseEvent) => {
       event.preventDefault();
       if (!document.hasFocus()) {
         return;
@@ -124,15 +142,15 @@ const Sidebar = React.forwardRef<HTMLDivElement, Props>(function Sidebar_(
       setOffset(
         direction === "rtl" ? event.pageX + width : event.pageX - width
       );
-      setResizing(true);
       setAnimating(false);
+      startResize(event);
     },
-    [width, direction]
+    [width, direction, startResize]
   );
 
   const handlePointerActivity = React.useCallback(
     (event: React.PointerEvent) => {
-      if (ui.sidebarIsClosed) {
+      if (sidebarIsClosed) {
         // don't reveal while a button is held, e.g. selecting text near the edge
         if (event.buttons !== 0) {
           return;
@@ -145,11 +163,11 @@ const Sidebar = React.forwardRef<HTMLDivElement, Props>(function Sidebar_(
         setPointerMoved(true);
       }
     },
-    [ui.sidebarIsClosed]
+    [sidebarIsClosed]
   );
 
   const handlePointerLeave = React.useCallback(
-    (ev) => {
+    (ev: React.PointerEvent) => {
       if (hasPointerMoved) {
         // clear any previous timeout
         if (hoverTimeoutRef.current) {
@@ -176,11 +194,11 @@ const Sidebar = React.forwardRef<HTMLDivElement, Props>(function Sidebar_(
   );
 
   React.useEffect(() => {
-    if (ui.sidebarIsClosed) {
+    if (sidebarIsClosed) {
       setHovering(false);
       setPointerMoved(false);
     }
-  }, [ui.sidebarIsClosed]);
+  }, [sidebarIsClosed]);
 
   // Reset stale hover state when the sidebar becomes visible after being
   // hidden via display:none (e.g. returning from settings). Without this, a
@@ -222,23 +240,7 @@ const Sidebar = React.forwardRef<HTMLDivElement, Props>(function Sidebar_(
     }
   }, [ui, minWidth, isCollapsing]);
 
-  React.useEffect(() => {
-    if (isResizing) {
-      document.body.style.cursor = "col-resize";
-      document.addEventListener("mousemove", handleDrag);
-      document.addEventListener("mouseup", handleStopDrag);
-    } else {
-      document.body.style.cursor = "initial";
-    }
-
-    window.addEventListener("blur", handleBlur);
-
-    return () => {
-      window.removeEventListener("blur", handleBlur);
-      document.removeEventListener("mousemove", handleDrag);
-      document.removeEventListener("mouseup", handleStopDrag);
-    };
-  }, [isResizing, handleDrag, handleBlur, handleStopDrag]);
+  useEventListener("blur", handleBlur);
 
   const handleReset = React.useCallback(() => {
     ui.set({ sidebarWidth: theme.sidebarWidth });
@@ -248,81 +250,109 @@ const Sidebar = React.forwardRef<HTMLDivElement, Props>(function Sidebar_(
     ui.setSidebarResizing(isResizing);
   }, [ui, isResizing]);
 
-  React.useEffect(() => {
-    if (location !== previousLocation) {
-      ui.hideMobileSidebar();
-    }
-  }, [ui, location, previousLocation]);
-
-  const style = React.useMemo(
-    () => ({
-      width: `${width}px`,
-    }),
-    [width]
+  // Subscribe to history rather than the location, so that the sidebar does
+  // not re-render on every navigation.
+  React.useEffect(
+    () =>
+      history.listen(() => {
+        ui.hideMobileSidebar();
+      }),
+    [ui, history]
   );
 
-  const handleCloseSidebar = () => {
-    ui.toggleMobileSidebar();
-  };
+  // On mobile the width comes from the viewport, not the resizable desktop width.
+  const style = React.useMemo(
+    () => (isMobile ? undefined : { width: `${width}px` }),
+    [isMobile, width]
+  );
+
+  // On mobile the sidebar is a drawer, so it uses the drawer colors.
+  const sidebarTheme = React.useMemo(
+    () =>
+      isMobile
+        ? {
+            ...theme,
+            sidebarBackground: theme.menuBackground,
+            sidebarHoverBackground: theme.menuItemSelected,
+            sidebarActiveBackground: theme.menuItemSelected,
+          }
+        : theme,
+    [isMobile, theme]
+  );
+
+  useSwipeToDismiss(internalRef, backdropRef, {
+    enabled: isMobile && ui.mobileSidebarVisible,
+    side: direction === "rtl" ? "right" : "left",
+    onDismiss: ui.hideMobileSidebar,
+  });
 
   return (
-    <TooltipProvider>
-      <Container
-        id="sidebar"
-        ref={mergedRef}
-        style={style}
-        $hidden={hidden}
-        $isHovering={isHovering}
-        $isAnimating={isAnimating}
-        $isSmallerThanMinimum={isSmallerThanMinimum}
-        $mobileSidebarVisible={ui.mobileSidebarVisible}
-        $collapsed={collapsed}
-        $isMobile={isMobile}
-        className={className}
-        onPointerDown={handlePointerActivity}
-        onPointerMove={handlePointerActivity}
-        onPointerLeave={handlePointerLeave}
-        column
-      >
-        {children}
+    <ThemeProvider theme={sidebarTheme}>
+      <TooltipProvider>
+        <Container
+          id="sidebar"
+          ref={mergedRef}
+          style={style}
+          $hidden={hidden}
+          $isHovering={isHovering}
+          $isAnimating={isAnimating}
+          $isSmallerThanMinimum={isSmallerThanMinimum}
+          $mobileSidebarVisible={ui.mobileSidebarVisible}
+          $collapsed={collapsed}
+          $isMobile={isMobile}
+          className={className}
+          onPointerDown={handlePointerActivity}
+          onPointerMove={handlePointerActivity}
+          onPointerLeave={handlePointerLeave}
+          column
+        >
+          {children}
 
-        {user && (
-          <AccountMenu>
-            <SidebarButton
-              showMoreMenu
-              title={user.name}
-              position="bottom"
-              image={
-                <Avatar
-                  alt={t("Avatar of {{ name }}", { name: user.name })}
-                  model={user}
-                  size={24}
-                />
-              }
-            >
-              <NotificationsPopover>
-                <SidebarButton
-                  position="bottom"
-                  image={<NotificationIcon />}
-                  aria-label={t("Notifications")}
-                  style={{ paddingInline: 4 }}
-                />
-              </NotificationsPopover>
-            </SidebarButton>
-          </AccountMenu>
-        )}
-        <ResizeBorder
-          onMouseDown={handleMouseDown}
-          onDoubleClick={ui.sidebarIsClosed ? undefined : handleReset}
+          {user && showAccountMenu && (
+            <AccountMenu>
+              <SidebarButton
+                showMoreMenu
+                title={user.name}
+                position="bottom"
+                image={
+                  <Avatar
+                    alt={t("Avatar of {{ name }}", { name: user.name })}
+                    model={user}
+                    size={24}
+                    showHoverCard={false}
+                  />
+                }
+              >
+                <NotificationsPopover>
+                  <SidebarButton
+                    position="bottom"
+                    image={<NotificationIcon />}
+                    aria-label={t("Notifications")}
+                    style={{ paddingInline: 4 }}
+                  />
+                </NotificationsPopover>
+              </SidebarButton>
+            </AccountMenu>
+          )}
+          {!isMobile && (
+            <ResizeBorder
+              onMouseDown={handleMouseDown}
+              onDoubleClick={sidebarIsClosed ? undefined : handleReset}
+            />
+          )}
+        </Container>
+        <Backdrop
+          ref={backdropRef}
+          $visible={ui.mobileSidebarVisible}
+          onClick={ui.hideMobileSidebar}
+          aria-hidden
         />
-      </Container>
-      {ui.mobileSidebarVisible && <Backdrop onClick={handleCloseSidebar} />}
-    </TooltipProvider>
+      </TooltipProvider>
+    </ThemeProvider>
   );
-});
+}
 
-const Backdrop = styled.a`
-  animation: ${fadeIn} 250ms ease-in-out;
+const Backdrop = styled.a<{ $visible: boolean }>`
   position: fixed;
   top: 0;
   left: 0;
@@ -331,6 +361,13 @@ const Backdrop = styled.a`
   cursor: default;
   z-index: ${depths.mobileSidebar - 1};
   background: ${s("backdrop")};
+  opacity: ${(props) => (props.$visible ? 1 : 0)};
+  pointer-events: ${(props) => (props.$visible ? "auto" : "none")};
+  transition: opacity ${drawerTransition};
+
+  ${breakpoint("tablet")`
+    display: none;
+  `};
 `;
 
 type ContainerProps = {
@@ -367,7 +404,7 @@ const Container = styled(Flex)<ContainerProps>`
   background: ${s("sidebarBackground")};
   transition:
     box-shadow 150ms ease-in-out,
-    transform 250ms cubic-bezier(0.34, 1.15, 0.64, 1)
+    transform ${drawerTransition}
       ${(props: ContainerProps) =>
         props.$isAnimating ? `, width ${ANIMATION_MS}ms ease-out` : ""};
   transform: translateX(
@@ -377,7 +414,53 @@ const Container = styled(Flex)<ContainerProps>`
   max-width: 80%;
   min-width: 280px;
   padding-inline-start: var(--sal);
+  padding-bottom: var(--sab, 0px);
   ${fadeOnDesktopBackgrounded()}
+
+  ${breakpoint("mobile", "tablet")`
+    /* Leaves a strip of the page visible to tap and close, as in Material navigation drawers. */
+    width: calc(100% - 56px);
+    max-width: 360px;
+    min-width: 0;
+    border-start-end-radius: 8px;
+    border-end-end-radius: 8px;
+    /* The negative spread keeps the shadow off the edge side, so a stretch cannot reveal it. */
+    box-shadow: ${(props: ContainerProps) =>
+      props.$mobileSidebarVisible
+        ? "12px 0 24px -12px rgb(0 0 0 / 16%)"
+        : "none"};
+
+    [dir="rtl"] & {
+      box-shadow: ${(props: ContainerProps) =>
+        props.$mobileSidebarVisible
+          ? "-12px 0 24px -12px rgb(0 0 0 / 16%)"
+          : "none"};
+    }
+
+    @supports (corner-shape: superellipse(2)) {
+      border-start-end-radius: 14px;
+      border-end-end-radius: 14px;
+      corner-shape: superellipse(2);
+    }
+
+    /* Fills the space behind the edge when the sidebar is stretched past open,
+       overlapping by a pixel so no seam shows at fractional offsets. */
+    &::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      inset-inline-end: calc(100% - 1px);
+      width: 100%;
+      background: inherit;
+    }
+
+    /* Horizontal gestures drag the sidebar closed, scroll containers inside reset the value. */
+    &,
+    & * {
+      touch-action: pan-y pinch-zoom;
+    }
+  `};
 
   [dir="rtl"] & {
     transform: translateX(
@@ -425,7 +508,7 @@ const Container = styled(Flex)<ContainerProps>`
         props.$collapsed ? `calc(100% - 8px)` : 0});
     }
 
-    ${(props: ContainerProps) => props.$isHovering && css(hoverStyles)}
+    ${(props: ContainerProps) => props.$isHovering && hoverStyles(props)}
 
     &:hover {
       ${ToggleButton} {

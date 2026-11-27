@@ -1,4 +1,5 @@
 import { SearchableModel } from "@shared/types";
+import env from "@server/env";
 import { Document, Collection, Comment } from "@server/models";
 import BaseProcessor from "@server/queues/processors/BaseProcessor";
 import type {
@@ -9,7 +10,6 @@ import type {
   CommentUpdateEvent,
   Event,
 } from "@server/types";
-import env from "@server/env";
 import SearchProviderManager from "@server/utils/SearchProviderManager";
 
 /**
@@ -37,39 +37,26 @@ export default class SearchIndexProcessor extends BaseProcessor {
   ];
 
   /**
-   * Returns true when queue-driven indexing is unnecessary: same contract as the
-   * legacy `process.env.SEARCH_PROVIDER === "postgres"` guard, extended so that a
-   * non-Postgres `SEARCH_PROVIDER_FALLBACK` still receives index events.
+   * Queue index jobs when the primary provider is external, or when a
+   * non-Postgres `SEARCH_PROVIDER_FALLBACK` still needs write-through events.
    *
-   * @returns whether to skip the search index processor entirely.
+   * @returns whether search index jobs should be enqueued for this processor.
    */
-  public static shouldSkipExternalIndexing(): boolean {
-    if (process.env.SEARCH_PROVIDER !== "postgres") {
-      return false;
+  static async shouldQueue(): Promise<boolean> {
+    if (env.SEARCH_PROVIDER !== "postgres") {
+      return true;
     }
 
     const fallback =
       process.env.SEARCH_PROVIDER_FALLBACK ?? env.SEARCH_PROVIDER_FALLBACK;
-    const fallbackNeedsQueue = Boolean(
+    return Boolean(
       fallback && fallback.trim().length > 0 && fallback !== "postgres"
     );
-    if (fallbackNeedsQueue) {
-      return false;
-    }
-
-    return true;
   }
 
   async perform(
     event: DocumentEvent | DocumentMovedEvent | CollectionEvent | CommentEvent
   ): Promise<void> {
-    // When every configured provider relies on Postgres tsvector triggers only,
-    // skip this processor. If a fallback external index is configured, keep
-    // running so that provider receives index/remove events.
-    if (SearchIndexProcessor.shouldSkipExternalIndexing()) {
-      return;
-    }
-
     const provider = SearchProviderManager.getProvider();
 
     switch (event.name) {

@@ -24,11 +24,11 @@ import { parseState } from "@server/utils/passport";
  * @returns the host if trusted, otherwise falls back to the base domain from env.URL.
  */
 async function getValidatedHost(host: string): Promise<string> {
-  const fallback = new URL(env.URL).host;
-
   if (!env.isCloudHosted) {
     return host;
   }
+
+  const fallback = new URL(env.URL).host;
 
   if (!host) {
     return fallback;
@@ -92,7 +92,11 @@ export default function createMiddleware(providerName: string) {
 
             // form a URL object with the err.redirectPath and replace the host
             const reqProtocol =
-              oauthState?.client === Client.Desktop ? "outline" : ctx.protocol;
+              oauthState?.client === Client.Desktop
+                ? env.isDevelopment
+                  ? "outline-dev"
+                  : "outline"
+                : ctx.protocol;
 
             const requestHost = await getValidatedHost(
               oauthState?.host ?? ctx.hostname

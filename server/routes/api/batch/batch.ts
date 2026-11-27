@@ -1,7 +1,7 @@
-import { chunk, snakeCase } from "es-toolkit/compat";
+import { omit, snakeCase } from "es-toolkit/compat";
 import type { Middleware } from "koa";
 import compose from "koa-compose";
-import Router from "koa-router";
+import Router from "@koa/router";
 import auth from "@server/middlewares/authentication";
 import {
   defaultRateLimiter,
@@ -11,10 +11,13 @@ import validate from "@server/middlewares/validate";
 import type { APIContext, AppContext } from "@server/types";
 import { AuthenticationType } from "@server/types";
 import { RateLimiterStrategy } from "@server/utils/RateLimiter";
+import { BatchableApiMethods } from "@shared/constants";
 import { toError } from "@shared/utils/error";
 import collections from "../collections";
 import documents from "../documents";
 import apiErrorHandler from "../middlewares/apiErrorHandler";
+import pins from "../pins";
+import stars from "../stars";
 import * as T from "./schema";
 
 const router = new Router();
@@ -37,25 +40,16 @@ const enforceRateLimit = defaultRateLimiter();
  * curated to simple JSON mutations — no reads (pagination), redirects, file
  * responses, or endpoints that set response headers.
  */
-const allowedMethods = new Set<string>([
-  "documents.update",
-  "documents.move",
-  "documents.archive",
-  "documents.restore",
-  "documents.unpublish",
-  "documents.delete",
-  "collections.update",
-  "collections.move",
-  "collections.archive",
-  "collections.restore",
-  "collections.delete",
-]);
+const allowedMethods = new Set<string>(BatchableApiMethods);
 
 /** Routers searched for an allowed method's middleware stack. */
-const dispatchableRouters: Router[] = [documents, collections];
+const dispatchableRouters: Router[] = [documents, collections, stars, pins];
 
 /** The number of sub-requests dispatched in parallel, to limit pool pressure. */
 const BatchConcurrency = 2;
+
+/** Methods that run alone, so that their effects apply in request order. */
+const sequentialMethods = new Set<string>(["documents.move"]);
 
 interface HttpError extends Error {
   status?: number;
@@ -112,19 +106,27 @@ function resolveStack(method: string): Middleware[] | undefined {
 function createSubContext(
   ctx: AppContext,
   method: string,
-  body: Record<string, unknown>
+  body: T.BatchRequestBody
 ) {
   const sub: AppContext = Object.create(ctx);
   // A shallow copy so middleware writes (auth, transaction) don't leak between
   // concurrent sub-requests or back to the parent.
   sub.state = { ...ctx.state };
   sub.request = Object.create(ctx.request);
-  sub.request.body = body;
+  // The parent's credential is the actor for every sub-request, so a token in
+  // the sub-request body must not re-authenticate it as a different one.
+  sub.request.body = omit(body, ["token"]);
   // Present the sub-request's own path so per-method rate limiting keys on the
   // dispatched method rather than the shared /batch path.
   Object.defineProperty(sub, "path", {
     configurable: true,
     get: () => `/${method}`,
+  });
+  // Credential scope is enforced against originalUrl, so it must also name the
+  // dispatched method rather than the parent /api/batch path.
+  Object.defineProperty(sub, "originalUrl", {
+    configurable: true,
+    get: () => `/api/${method}`,
   });
 
   const captured: { body?: RouteResponse; status: number } = { status: 404 };
@@ -171,7 +173,7 @@ function createSubContext(
 async function dispatch(
   ctx: AppContext,
   method: string,
-  body: Record<string, unknown>
+  body: T.BatchRequestBody
 ): Promise<BatchResult> {
   const stack = resolveStack(method);
   if (!stack) {
@@ -203,6 +205,42 @@ async function dispatch(
   }
 }
 
+/**
+ * Splits requests into groups that are dispatched in parallel, bounded so that
+ * a single batch can't exhaust the pool. Sequential methods get a group each.
+ *
+ * @param requests The batched requests, in order.
+ * @returns the groups to dispatch one after another.
+ */
+function groupRequests(
+  requests: T.BatchReq["body"]["requests"]
+): T.BatchReq["body"]["requests"][] {
+  const groups: T.BatchReq["body"]["requests"][] = [];
+  let group: T.BatchReq["body"]["requests"] = [];
+
+  for (const request of requests) {
+    if (sequentialMethods.has(request.method)) {
+      if (group.length) {
+        groups.push(group);
+        group = [];
+      }
+      groups.push([request]);
+      continue;
+    }
+
+    group.push(request);
+    if (group.length === BatchConcurrency) {
+      groups.push(group);
+      group = [];
+    }
+  }
+
+  if (group.length) {
+    groups.push(group);
+  }
+  return groups;
+}
+
 router.post(
   "batch",
   rateLimiter(RateLimiterStrategy.TwentyFivePerMinute),
@@ -219,8 +257,7 @@ router.post(
 
     try {
       const data: BatchResult[] = [];
-      // Process in bounded groups so a single batch can't exhaust the pool.
-      for (const group of chunk(requests, BatchConcurrency)) {
+      for (const group of groupRequests(requests)) {
         const results = await Promise.all(
           group.map((request) =>
             dispatch(ctx, request.method, request.body ?? {})

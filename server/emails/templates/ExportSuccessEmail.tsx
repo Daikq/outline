@@ -1,6 +1,7 @@
 import * as React from "react";
 import { NotificationEventType } from "@shared/types";
 import env from "@server/env";
+import { FileOperation } from "@server/models";
 import NotificationSettingsHelper from "@server/models/helpers/NotificationSettingsHelper";
 import type { EmailProps } from "./BaseEmail";
 import BaseEmail, { EmailMessageCategory } from "./BaseEmail";
@@ -55,7 +56,7 @@ export default class ExportSuccessEmail extends BaseEmail<
   }
 
   protected preview() {
-    return this.t("Here's your request data export from {{ appName }}", {
+    return this.t("Here’s your requested data export from {{ appName }}", {
       appName: env.APP_NAME,
     });
   }
@@ -66,7 +67,9 @@ export default class ExportSuccessEmail extends BaseEmail<
     return `
 ${this.t("Your Data Export")}
 
-${this.t("Your requested data export is complete, you can download from the link below in a browser that is logged into your account.")}
+${this.t("Your requested data export is complete. You can download it from the link below in a browser that is logged in to your account.")}
+
+${this.t("This export will be available to download for {{ days }} days.", { days: FileOperation.expiryDays })}
 
 ${downloadLink}
 `;
@@ -86,7 +89,13 @@ ${downloadLink}
           <Heading>{this.t("Your Data Export")}</Heading>
           <p>
             {this.t(
-              "Your requested data export is complete - you can download from the link below in a browser that is logged into your account."
+              "Your requested data export is complete. You can download it from the link below in a browser that is logged in to your account."
+            )}
+          </p>
+          <p>
+            {this.t(
+              "This export will be available to download for {{ days }} days.",
+              { days: FileOperation.expiryDays }
             )}
           </p>
           <EmptySpace height={10} />

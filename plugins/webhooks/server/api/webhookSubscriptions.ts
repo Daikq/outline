@@ -1,4 +1,4 @@
-import Router from "koa-router";
+import Router from "@koa/router";
 import { compact, isEmpty } from "es-toolkit/compat";
 import { Op, Sequelize, type WhereOptions } from "sequelize";
 import { UserRole } from "@shared/types";
@@ -12,6 +12,7 @@ import pagination, {
 } from "@server/routes/api/middlewares/pagination";
 import type { APIContext } from "@server/types";
 import { AuthenticationType } from "@server/types";
+import { QueryHelper } from "@server/storage/QueryHelper";
 import presentWebhookSubscription from "../presenters/webhookSubscription";
 import * as T from "./schema";
 
@@ -43,7 +44,7 @@ router.post(
       };
     }
 
-    const replacements = { query: `%${query}%` };
+    const replacements = { query: QueryHelper.likeContains(query ?? "") };
 
     const { results, pagination } = await paginateQuery(
       ctx,
@@ -64,7 +65,6 @@ router.post(
       () =>
         WebhookSubscription.count({
           where,
-          // @ts-expect-error Types are incorrect for count
           replacements,
         }) as unknown as Promise<number>
     );
@@ -121,13 +121,15 @@ router.post(
 
     const webhookSubscription = await WebhookSubscription.findByPk(id, {
       rejectOnEmpty: true,
-      lock: transaction.LOCK.UPDATE,
+      lock: { level: transaction.LOCK.NO_KEY_UPDATE, of: WebhookSubscription },
       transaction,
     });
 
     authorize(user, "delete", webhookSubscription);
 
-    await webhookSubscription.destroyWithCtx(ctx);
+    await webhookSubscription.destroyWithCtx(ctx, {
+      data: { name: webhookSubscription.name },
+    });
 
     ctx.body = {
       success: true,
@@ -150,19 +152,23 @@ router.post(
 
     const webhookSubscription = await WebhookSubscription.findByPk(id, {
       rejectOnEmpty: true,
-      lock: transaction.LOCK.UPDATE,
+      lock: { level: transaction.LOCK.NO_KEY_UPDATE, of: WebhookSubscription },
       transaction,
     });
 
     authorize(user, "update", webhookSubscription);
 
-    await webhookSubscription.updateWithCtx(ctx, {
-      name,
-      url,
-      events: compact(events),
-      enabled: true,
-      secret: isEmpty(secret) ? undefined : secret,
-    });
+    await webhookSubscription.updateWithCtx(
+      ctx,
+      {
+        name,
+        url,
+        events: compact(events),
+        enabled: true,
+        secret: secret === "" ? null : secret,
+      },
+      { data: { name } }
+    );
 
     ctx.body = {
       data: presentWebhookSubscription(webhookSubscription),

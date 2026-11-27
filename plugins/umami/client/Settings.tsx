@@ -16,7 +16,7 @@ import Text from "~/components/Text";
 import useStores from "~/hooks/useStores";
 import Icon from "./Icon";
 import Flex from "~/components/Flex";
-import { disconnectAnalyticsIntegrationFactory } from "~/actions/definitions/integrations";
+import { disconnectAnalyticsIntegrationActionFactory } from "~/actions/definitions/integrations";
 import styled from "styled-components";
 
 type FormData = {
@@ -88,7 +88,7 @@ function Umami() {
 
       <Text as="p" type="secondary">
         <Trans>
-          Configure a Umami installation to send views and analytics from the
+          Configure an Umami installation to send views and analytics from the
           workspace to your own Umami instance.
         </Trans>
       </Text>
@@ -97,7 +97,7 @@ function Umami() {
           label={t("Instance URL")}
           name="umamiDomain"
           description={t(
-            "The URL of your Umami instance. If you are using Umami Cloud it will begin with {{ url }}",
+            "The URL of your Umami instance. If you are using Umami Cloud, it will begin with {{ url }}",
             {
               url: "https://cloud.umami.is/",
             }
@@ -147,7 +147,7 @@ function Umami() {
           </StyledSubmit>
 
           <Button
-            action={disconnectAnalyticsIntegrationFactory(integration)}
+            action={disconnectAnalyticsIntegrationActionFactory(integration)}
             disabled={formState.isSubmitting}
             neutral
             hideIcon

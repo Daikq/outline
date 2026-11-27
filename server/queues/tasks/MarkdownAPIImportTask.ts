@@ -1,9 +1,15 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { escapeRegExp } from "es-toolkit/compat";
+import { escapeRegExp, truncate } from "es-toolkit/compat";
 import mime from "mime-types";
+import type { Node } from "prosemirror-model";
 import { UniqueConstraintError } from "sequelize";
-import { DocumentValidation } from "@shared/validations";
+import { replaceMarkdownLinks } from "@shared/utils/markdown";
+import {
+  CollectionValidation,
+  DocumentValidation,
+  ImportValidation,
+} from "@shared/validations";
 import type {
   ImportTaskInput,
   ImportTaskOutput,
@@ -15,6 +21,7 @@ import { AttachmentPreset } from "@shared/types";
 import attachmentCreator from "@server/commands/attachmentCreator";
 import { createContext } from "@server/context";
 import env from "@server/env";
+import { FileImportError } from "@server/errors";
 import Logger from "@server/logging/Logger";
 import type { ImportTask } from "@server/models";
 import { Attachment } from "@server/models";
@@ -28,7 +35,7 @@ import type { ZipTreeNode } from "@server/utils/ZipHelper";
 import ZipHelper from "@server/utils/ZipHelper";
 import type { ProcessOutput } from "./APIImportTask";
 import APIImportTask from "./APIImportTask";
-import { DocumentConverter } from "@server/utils/DocumentConverter";
+import { DocumentConverter } from "@server/converters/DocumentConverter";
 
 type Markdown = IntegrationService.Markdown;
 
@@ -36,15 +43,18 @@ interface DiscoveredDocument {
   id: string;
   title: string;
   pathInZip: string;
-  collectionId: string;
+  rootId: string;
   parentDocumentId?: string;
   markdownText: string;
   children: DiscoveredDocument[];
 }
 
-interface DiscoveredCollection {
+interface DiscoveredRootNode {
   id: string;
   title: string;
+  synthetic?: boolean;
+  /** The markdown file that holds the content of this root node, if any. */
+  contentFile?: ZipTreeNode;
   children: DiscoveredDocument[];
 }
 
@@ -124,31 +134,35 @@ export function rewriteAttachmentPaths(
  *                     resolving relative link targets against docMap keys.
  * @param docMap Map of document path (as it appeared in the zip) to its
  *               pre-assigned externalId.
+ * @param resolve Optional fallback called with the destination and label of
+ *                links the path lookup cannot resolve; returns the
+ *                externalId of the linked document, or undefined to leave
+ *                the link untouched.
  * @returns Markdown text with internal `.md` link targets replaced by
  *          `<<id>>` references.
  */
 export function rewriteInternalLinks(
   markdown: string,
   documentPath: string,
-  docMap: Record<string, string>
+  docMap: Record<string, string>,
+  resolve?: (href: string, label: string) => string | undefined
 ): string {
   const basePath = path.dirname(documentPath);
-  const internalLinks = [...markdown.matchAll(/\[[^\]]+\]\(([^)]+\.md)\)/g)];
 
-  let text = markdown;
-  for (const match of internalLinks) {
-    const referredDocPath = match[1];
-    const normalizedDocPath = decodeURI(
-      path.normalize(`${basePath}/${referredDocPath}`)
-    );
-
-    const referredDocId = docMap[normalizedDocPath];
-    if (referredDocId) {
-      text = text.replace(referredDocPath, `<<${referredDocId}>>`);
+  return replaceMarkdownLinks(markdown, (href, label) => {
+    let referredDocId: string | undefined;
+    try {
+      const normalizedDocPath = decodeURI(
+        path.normalize(`${basePath}/${href}`)
+      );
+      referredDocId = docMap[normalizedDocPath];
+    } catch {
+      referredDocId = undefined;
     }
-  }
 
-  return text;
+    referredDocId ??= resolve?.(href, label);
+    return referredDocId ? `<<${referredDocId}>>` : undefined;
+  });
 }
 
 export default class MarkdownAPIImportTask extends APIImportTask<Markdown> {
@@ -278,23 +292,49 @@ export default class MarkdownAPIImportTask extends APIImportTask<Markdown> {
             );
             markdownByNode.set(node, buffer.toString("utf8"));
           }
+        },
+        // Text read from the archive may not exceed the upload size limit.
+        {
+          maxEntries: ImportValidation.maxZipEntries,
+          maxTotalSize: AttachmentHelper.presetToMaxUploadSize(
+            AttachmentPreset.WorkspaceImport
+          ),
         }
       );
 
-      const rootNodes = this.resolveCollectionRootNodes(tree.children);
+      const topLevelNodes = this.resolveCollectionRootNodes(tree.children);
 
-      if (rootNodes.length === 0) {
-        throw new Error("Could not find valid content in zip file");
+      if (topLevelNodes.length === 0) {
+        throw FileImportError("Could not find valid content in zip file");
       }
 
-      const collections: DiscoveredCollection[] = [];
+      const rootNodes: DiscoveredRootNode[] = [];
       const manifest: MarkdownAttachmentManifestItem[] = [];
+      // Loose markdown files that sit at the archive root rather than inside a
+      // root folder are gathered into a synthetic fallback root node below.
+      const looseDocuments: ZipTreeNode[] = [];
+      // Folders that hold the children of a loose markdown file of the same name.
+      const looseDocumentFolders: ZipTreeNode[] = [];
+      const hasDestination =
+        !!importTask.import.collectionId || !!importTask.import.documentId;
+      const looseFilesByTitle = new Map(
+        topLevelNodes
+          .filter((node) => this.isMarkdownFile(node))
+          .map((node) => [node.title, node])
+      );
 
-      for (const node of rootNodes) {
+      for (const node of topLevelNodes) {
         if (node.children.length === 0) {
-          Logger.debug("task", `Unhandled file in zip: ${node.pathInZip}`, {
-            importTaskId: importTask.id,
-          });
+          if (this.isMarkdownFile(node)) {
+            looseDocuments.push(node);
+          } else {
+            manifest.push({
+              id: randomUUID(),
+              name: node.name,
+              pathInZip: node.pathInZip,
+              mimeType: mime.lookup(node.name) || "application/octet-stream",
+            });
+          }
           continue;
         }
 
@@ -303,17 +343,51 @@ export default class MarkdownAPIImportTask extends APIImportTask<Markdown> {
           continue;
         }
 
-        const collection: DiscoveredCollection = {
+        // A document export writes "name.md" beside "name/". In a destination
+        // they form one document, otherwise the file is the collection overview.
+        const contentFile = looseFilesByTitle.get(node.title);
+        if (contentFile && hasDestination) {
+          looseDocumentFolders.push(node);
+          continue;
+        }
+
+        const rootNode: DiscoveredRootNode = {
           id: randomUUID(),
           title: node.title,
+          contentFile,
           children: [],
         };
-        collections.push(collection);
+        rootNodes.push(rootNode);
 
         this.collectDocumentsAndAttachments({
           children: node.children,
-          collectionId: collection.id,
-          out: collection.children,
+          rootId: rootNode.id,
+          out: rootNode.children,
+          manifest,
+          markdownByNode,
+        });
+      }
+
+      const contentFiles = new Set(rootNodes.map((c) => c.contentFile));
+      // Folders follow the files so that merged documents keep the file's path.
+      const syntheticChildren = [
+        ...looseDocuments.filter((node) => !contentFiles.has(node)),
+        ...looseDocumentFolders,
+      ];
+
+      if (syntheticChildren.length > 0) {
+        const rootNode: DiscoveredRootNode = {
+          id: randomUUID(),
+          title: this.fallbackRootNodeTitle(),
+          synthetic: true,
+          children: [],
+        };
+        rootNodes.push(rootNode);
+
+        this.collectDocumentsAndAttachments({
+          children: syntheticChildren,
+          rootId: rootNode.id,
+          out: rootNode.children,
           manifest,
           markdownByNode,
         });
@@ -329,59 +403,69 @@ export default class MarkdownAPIImportTask extends APIImportTask<Markdown> {
           collectDocMap(d.children);
         }
       };
-      for (const c of collections) {
+      for (const c of rootNodes) {
+        if (c.contentFile) {
+          docMap[c.contentFile.pathInZip] = c.id;
+        }
         collectDocMap(c.children);
       }
 
       // Replace (not append) anything past the create-time placeholder with
-      // the freshly discovered collections so a retried bootstrap doesn't
+      // the freshly discovered root nodes so a retried bootstrap doesn't
       // accumulate duplicate entries with fresh UUIDs from a previous
-      // partial run. ImportsProcessor's persistence pass treats these as
-      // collections.
+      // partial run. ImportsProcessor's persistence pass materializes these
+      // as collections (default) or root documents (destination mode).
       const associatedImport = importTask.import;
       const placeholder = associatedImport.input[0];
       associatedImport.input = [
         placeholder,
-        ...collections.map((c) => ({
+        ...rootNodes.map((c) => ({
           externalId: c.id,
           permission: placeholder.permission,
+          synthetic: c.synthetic,
         })),
       ];
-      associatedImport.scratch = { storageKey, manifest };
+
+      associatedImport.scratch = { storageKey, manifest, docMap };
       await associatedImport.save();
 
-      // Append collection placeholder items so ImportsProcessor iterates
+      // Append root-node placeholder items so ImportsProcessor iterates
       // them during the bootstrap row (the earliest createdAt) — that
-      // guarantees collections land in the DB before any per-page document
+      // guarantees root nodes land in the DB before any per-page document
       // references them.
-      const collectionInputItems: MarkdownPageImportTaskInputItem[] =
-        collections.map((c) => ({
-          externalId: c.id,
-          title: c.title,
-          path: c.title,
-          markdownText: "",
-          attachmentMap: [],
-          docMap: {},
-        }));
+      const rootInputItems: MarkdownPageImportTaskInputItem[] = rootNodes.map(
+        (c) => {
+          const markdownText = c.contentFile
+            ? (markdownByNode.get(c.contentFile) ?? "")
+            : "";
+          return {
+            externalId: c.id,
+            title: c.title,
+            path: c.contentFile?.pathInZip ?? c.title,
+            markdownText,
+            attachmentMap: this.attachmentsReferencedBy(markdownText, manifest),
+          };
+        }
+      );
 
-      importTask.input = [importTask.input[0], ...collectionInputItems];
+      importTask.input = [importTask.input[0], ...rootInputItems];
 
-      const collectionOutputs: ImportTaskOutput = collections.map((c) => ({
-        externalId: c.id,
-        title: c.title,
-        content: ProsemirrorDataHelper.getEmpty() as ProsemirrorDoc,
-      }));
+      const rootOutputs: ImportTaskOutput = await Promise.all(
+        rootInputItems.map((item) =>
+          this.convertPage(item, docMap, CollectionValidation.maxNameLength)
+        )
+      );
 
-      // First wave of document tasks: only top-level docs in each collection.
+      // First wave of document tasks: only top-level docs in each root node.
       // Each carries its descendants in `children` and the per-page handler
       // re-emits them as the next wave of childTasksInput, producing a strict
       // depth-ordered cascade of ImportTask rows so parent FKs are always
       // satisfied at child-doc creation time.
-      const childTasksInput: ImportTaskInput<Markdown> = collections.flatMap(
-        (c) => c.children.map((d) => this.toPageInput(d, manifest, docMap))
+      const childTasksInput: ImportTaskInput<Markdown> = rootNodes.flatMap(
+        (c) => c.children.map((d) => this.toPageInput(d, manifest))
       );
 
-      return { taskOutput: collectionOutputs, childTasksInput };
+      return { taskOutput: rootOutputs, childTasksInput };
     } finally {
       await handle.cleanup().catch(() => {});
     }
@@ -394,25 +478,22 @@ export default class MarkdownAPIImportTask extends APIImportTask<Markdown> {
    *
    * @param doc The discovered document, including its descendants.
    * @param manifest The full attachment manifest (used for per-page refs).
-   * @param docMap Path → externalId map for internal link rewriting.
    * @returns A self-contained per-page task input.
    */
   private toPageInput(
     doc: DiscoveredDocument,
-    manifest: MarkdownAttachmentManifestItem[],
-    docMap: Record<string, string>
+    manifest: MarkdownAttachmentManifestItem[]
   ): MarkdownPageImportTaskInputItem {
     return {
       externalId: doc.id,
       parentExternalId: doc.parentDocumentId,
-      collectionExternalId: doc.collectionId,
+      rootExternalId: doc.rootId,
       title: doc.title,
       path: doc.pathInZip,
       markdownText: doc.markdownText,
       attachmentMap: this.attachmentsReferencedBy(doc.markdownText, manifest),
-      docMap,
       children: doc.children.length
-        ? doc.children.map((c) => this.toPageInput(c, manifest, docMap))
+        ? doc.children.map((c) => this.toPageInput(c, manifest))
         : undefined,
     };
   }
@@ -423,35 +504,15 @@ export default class MarkdownAPIImportTask extends APIImportTask<Markdown> {
     const taskOutput: ImportTaskOutput = [];
     const childTasksInput: MarkdownPageImportTaskInputItem[] = [];
 
+    // docMap is stored once on scratch rather than embedded in each page's
+    // input (see processBootstrap) — read it back here for link rewriting.
+    const docMap = importTask.import.scratch?.docMap ?? {};
+
     const items = importTask.input as MarkdownPageImportTaskInputItem[];
     for (const item of items) {
-      // Empty markdown short-circuits — used by collection placeholders so
-      // ImportsProcessor sees their externalId paired with empty content and
-      // builds a Collection rather than a Document. (Currently collections
-      // are persisted via the bootstrap task itself, so this branch is only
-      // a defensive fallback.)
-      if (!item.markdownText) {
-        taskOutput.push({
-          externalId: item.externalId,
-          title: item.title,
-          content: ProsemirrorDataHelper.getEmpty() as ProsemirrorDoc,
-        });
-      } else {
-        const transformedMarkdown = this.rewriteMarkdown(item);
-        const { doc, title, icon } = await DocumentConverter.convert(
-          transformedMarkdown,
-          path.basename(item.path),
-          "text/markdown",
-          { extractTitle: this.shouldExtractTitleFromHeading() }
-        );
-
-        taskOutput.push({
-          externalId: item.externalId,
-          title: title || item.title,
-          icon,
-          content: doc.toJSON() as ProsemirrorDoc,
-        });
-      }
+      taskOutput.push(
+        await this.convertPage(item, docMap, DocumentValidation.maxTitleLength)
+      );
 
       // Cascade this doc's direct descendants as the next task wave. Their
       // ImportTask rows will be created after the current one returns, so
@@ -466,6 +527,46 @@ export default class MarkdownAPIImportTask extends APIImportTask<Markdown> {
   }
 
   /**
+   * Converts a page's markdown text into task output.
+   *
+   * @param item The per-page task input.
+   * @param docMap Path → externalId map for internal link rewriting.
+   * @param maxTitleLength The maximum length of the title in the output.
+   * @returns The task output for the page.
+   */
+  private async convertPage(
+    item: MarkdownPageImportTaskInputItem,
+    docMap: Record<string, string>,
+    maxTitleLength: number
+  ): Promise<ImportTaskOutput[number]> {
+    // Empty markdown short-circuits, as a root node without a content file has
+    // no text to convert.
+    if (!item.markdownText) {
+      return {
+        externalId: item.externalId,
+        title: truncate(item.title, { length: maxTitleLength }),
+        content: ProsemirrorDataHelper.getEmpty() as ProsemirrorDoc,
+      };
+    }
+
+    const converted = await DocumentConverter.convert(
+      this.rewriteMarkdown(item, docMap),
+      path.basename(item.path),
+      "text/markdown",
+      { extractTitle: this.shouldExtractTitleFromHeading() }
+    );
+
+    return {
+      externalId: item.externalId,
+      title: truncate(converted.title || item.title, {
+        length: maxTitleLength,
+      }),
+      icon: converted.icon,
+      content: this.transformDocument(converted.doc).toJSON() as ProsemirrorDoc,
+    };
+  }
+
+  /**
    * Pre-rewrites a page's markdown text. Internal `.md` links become mention
    * markdown so the editor parses them as Document mentions. Attachment paths
    * are first reduced to `<<id>>` placeholders by the shared rewriter, then
@@ -475,10 +576,20 @@ export default class MarkdownAPIImportTask extends APIImportTask<Markdown> {
    * an angle-bracket-wrapped URL (which produced broken image src attrs).
    *
    * @param page The per-page task input.
+   * @param docMap Path → externalId map for internal link rewriting, shared
+   *               across all pages via `Import.scratch`.
    * @returns Rewritten markdown text ready for DocumentConverter.
    */
-  private rewriteMarkdown(page: MarkdownPageImportTaskInputItem): string {
-    let text = rewriteInternalLinks(page.markdownText, page.path, page.docMap);
+  private rewriteMarkdown(
+    page: MarkdownPageImportTaskInputItem,
+    docMap: Record<string, string>
+  ): string {
+    let text = rewriteInternalLinks(
+      page.markdownText,
+      page.path,
+      docMap,
+      (href, label) => this.resolveLinkedDocument(href, label, docMap)
+    );
 
     // Convert `[label](<<id>>)` links from rewriteInternalLinks into mention
     // markdown the editor recognises: `@[label](mention://<uuid>/document/<id>)`.
@@ -532,6 +643,62 @@ export default class MarkdownAPIImportTask extends APIImportTask<Markdown> {
    */
   protected resolveCollectionRootNodes(nodes: ZipTreeNode[]): ZipTreeNode[] {
     return nodes;
+  }
+
+  /**
+   * Resolves a link destination that does not point at a markdown file in the
+   * archive to a document in the import. The base implementation resolves
+   * nothing; subclasses can override to map a source's own document URLs
+   * onto the documents discovered in the archive.
+   *
+   * @param href The link destination as written in the markdown.
+   * @param label The link label as written in the markdown.
+   * @param docMap Map of document path in the zip to its externalId.
+   * @returns The externalId of the linked document, or undefined.
+   */
+  protected resolveLinkedDocument(
+    // oxlint-disable-next-line @typescript-eslint/no-unused-vars
+    href: string,
+    // oxlint-disable-next-line @typescript-eslint/no-unused-vars
+    label: string,
+    // oxlint-disable-next-line @typescript-eslint/no-unused-vars
+    docMap: Record<string, string>
+  ): string | undefined {
+    return undefined;
+  }
+
+  /**
+   * Post-processes a converted document before it is handed to the attachment
+   * upload step. The base implementation returns the document unchanged;
+   * subclasses can override to reshape source-specific content.
+   *
+   * @param doc The converted ProseMirror document.
+   * @returns The document to persist.
+   */
+  protected transformDocument(doc: Node): Node {
+    return doc;
+  }
+
+  /**
+   * Title for the fallback root node that holds markdown files found loose at
+   * the archive root (outside any folder). Subclasses can override to give it
+   * a source-appropriate name.
+   *
+   * @returns The fallback root node title.
+   */
+  protected fallbackRootNodeTitle(): string {
+    return "Documents";
+  }
+
+  /**
+   * Detects files in the archive that hold a markdown document.
+   *
+   * @param node ZipTreeNode to inspect.
+   * @returns true when the node is a markdown file.
+   */
+  private isMarkdownFile(node: ZipTreeNode): boolean {
+    const ext = path.extname(node.name).toLowerCase();
+    return node.children.length === 0 && (ext === ".md" || ext === ".markdown");
   }
 
   /**
@@ -593,7 +760,7 @@ export default class MarkdownAPIImportTask extends APIImportTask<Markdown> {
    * per-page task cascade consumes.
    *
    * @param children ZipTreeNode children of the current folder.
-   * @param collectionId Pre-assigned id of the enclosing collection.
+   * @param rootId Pre-assigned id of the enclosing root node.
    * @param parentDocumentId Optional parent document id when nested.
    * @param out Sibling accumulator to push discovered documents into.
    * @param manifest Attachment manifest accumulator.
@@ -601,19 +768,29 @@ export default class MarkdownAPIImportTask extends APIImportTask<Markdown> {
    */
   private collectDocumentsAndAttachments({
     children,
-    collectionId,
+    rootId,
     parentDocumentId,
     out,
     manifest,
     markdownByNode,
   }: {
     children: ZipTreeNode[];
-    collectionId: string;
+    rootId: string;
     parentDocumentId?: string;
     out: DiscoveredDocument[];
     manifest: MarkdownAttachmentManifestItem[];
     markdownByNode: Map<ZipTreeNode, string>;
   }): void {
+    // Index existing docs by title so the folder/file merge lookup below is O(1)
+    // instead of an `out.find` scan per child (O(n²) over the number of siblings
+    // in a single directory). First occurrence wins, mirroring `find`.
+    const byTitle = new Map<string, DiscoveredDocument>();
+    for (const doc of out) {
+      if (!byTitle.has(doc.title)) {
+        byTitle.set(doc.title, doc);
+      }
+    }
+
     for (const child of children) {
       if (child.children.length > 0 && this.isAttachmentFolder(child)) {
         this.collectAttachments(child, manifest);
@@ -640,7 +817,7 @@ export default class MarkdownAPIImportTask extends APIImportTask<Markdown> {
       // Folder-and-file with the same title (a "name.md" alongside a "name/"
       // directory) is merged onto a single document: the folder body picks up
       // the file's markdown text, and the folder's contents become children.
-      const sibling = out.find((d) => d.title === child.title);
+      const sibling = byTitle.get(child.title);
 
       if (sibling) {
         if (sibling.markdownText === "" && markdownText) {
@@ -649,7 +826,7 @@ export default class MarkdownAPIImportTask extends APIImportTask<Markdown> {
         if (isFolder) {
           this.collectDocumentsAndAttachments({
             children: child.children,
-            collectionId,
+            rootId,
             parentDocumentId: sibling.id,
             out: sibling.children,
             manifest,
@@ -663,17 +840,18 @@ export default class MarkdownAPIImportTask extends APIImportTask<Markdown> {
         id,
         title: child.title,
         pathInZip: child.pathInZip,
-        collectionId,
+        rootId,
         parentDocumentId,
         markdownText,
         children: [],
       };
       out.push(node);
+      byTitle.set(node.title, node);
 
       if (isFolder) {
         this.collectDocumentsAndAttachments({
           children: child.children,
-          collectionId,
+          rootId,
           parentDocumentId: id,
           out: node.children,
           manifest,

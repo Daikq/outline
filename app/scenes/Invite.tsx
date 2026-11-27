@@ -75,14 +75,20 @@ function Invite({ onSubmit }: Props) {
     [onSubmit, invites, role, t, users]
   );
 
-  const handleChange = React.useCallback((ev, index: number) => {
-    setInvites((prevInvites) => {
-      const newInvites = [...prevInvites];
-      newInvites[index][ev.target.name as keyof InviteRequest] =
-        ev.target.value;
-      return newInvites;
-    });
-  }, []);
+  const handleChange = React.useCallback(
+    (
+      ev: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>,
+      index: number
+    ) => {
+      setInvites((prevInvites) => {
+        const newInvites = [...prevInvites];
+        newInvites[index][ev.target.name as keyof InviteRequest] =
+          ev.target.value;
+        return newInvites;
+      });
+    },
+    []
+  );
 
   const handleAdd = React.useCallback(() => {
     if (invites.length >= UserValidation.maxInvitesPerRequest) {
@@ -122,13 +128,13 @@ function Invite({ onSubmit }: Props) {
         content={
           <>
             {collections.nonPrivate.map((collection) => (
-              <li key={collection.id}>{collection.name}</li>
+              <li key={collection.id}>{collection.displayName}</li>
             ))}
           </>
         }
       >
         <strong>
-          <Trans>{{ collectionCount }} collections</Trans>
+          {t("{{ count }} collection", { count: collectionCount })}
         </strong>
       </Tooltip>
       .{" "}
@@ -188,7 +194,7 @@ function Invite({ onSubmit }: Props) {
             {collectionAccessNote}
             {can.update && (
               <Trans>
-                As an admin you can also{" "}
+                As an admin, you can also{" "}
                 <Link to="/settings/authentication">enable email sign-in</Link>.
               </Trans>
             )}
@@ -256,7 +262,7 @@ function Invite({ onSubmit }: Props) {
             data-event-category="invite"
             data-event-action="sendInvites"
           >
-            {isSaving ? `${t("Inviting")}…` : t("Send Invites")}
+            {isSaving ? `${t("Inviting")}…` : t("Send invites")}
           </Button>
         </Flex>
       </Flex>

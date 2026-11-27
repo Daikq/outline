@@ -58,13 +58,6 @@ describe("AuthenticationHelper", () => {
         expect(canAccess("/api/documents.create", scopes)).toBe(false);
         expect(canAccess("/api/collections.create", scopes)).toBe(false);
       });
-
-      it("should allow wildcard namespaces", async () => {
-        const scopes = ["/api/*.info"];
-
-        expect(canAccess("/api/documents.info", scopes)).toBe(true);
-        expect(canAccess("/api/documents.create", scopes)).toBe(false);
-      });
     });
 
     describe("namespaced access scopes", () => {
@@ -78,6 +71,36 @@ describe("AuthenticationHelper", () => {
         expect(canAccess("/api/documents.update", scopes)).toBe(false);
         expect(canAccess("/api/users.info", scopes)).toBe(false);
         expect(canAccess("/api/users.create", scopes)).toBe(false);
+      });
+
+      it("collections read scope grants access to membership listing", async () => {
+        const scopes = ["collections:read"];
+
+        expect(canAccess("/api/collections.list", scopes)).toBe(true);
+        expect(canAccess("/api/collections.memberships", scopes)).toBe(true);
+        expect(canAccess("/api/collections.group_memberships", scopes)).toBe(
+          true
+        );
+        expect(canAccess("/api/collections.add_user", scopes)).toBe(false);
+        expect(canAccess("/api/collections.remove_user", scopes)).toBe(false);
+        expect(canAccess("/api/documents.memberships", scopes)).toBe(false);
+      });
+
+      it("attachments read scope grants access to redirect", async () => {
+        const scopes = ["attachments:read"];
+
+        expect(canAccess("/api/attachments.info", scopes)).toBe(true);
+        expect(canAccess("/api/attachments.redirect", scopes)).toBe(true);
+        expect(canAccess("/api/attachments.create", scopes)).toBe(false);
+        expect(canAccess("/api/attachments.delete", scopes)).toBe(false);
+      });
+
+      it("files read scope grants access to get", async () => {
+        const scopes = ["files:read"];
+
+        expect(canAccess("/api/files.get", scopes)).toBe(true);
+        expect(canAccess("/api/files.get?sig=abc", scopes)).toBe(true);
+        expect(canAccess("/api/files.create", scopes)).toBe(false);
       });
 
       it("write", async () => {
@@ -115,6 +138,12 @@ describe("AuthenticationHelper", () => {
         expect(canAccess("/api/users.info", scopes)).toBe(true);
         expect(canAccess("/api/groups.info", scopes)).toBe(true);
         expect(canAccess("/api/collections.list", scopes)).toBe(true);
+        expect(canAccess("/api/collections.memberships", scopes)).toBe(true);
+        expect(canAccess("/api/collections.group_memberships", scopes)).toBe(
+          true
+        );
+        expect(canAccess("/api/attachments.redirect", scopes)).toBe(true);
+        expect(canAccess("/api/files.get", scopes)).toBe(true);
         expect(canAccess("/api/documents.create", scopes)).toBe(false);
         expect(canAccess("/api/documents.update", scopes)).toBe(false);
         expect(canAccess("/api/users.create", scopes)).toBe(false);

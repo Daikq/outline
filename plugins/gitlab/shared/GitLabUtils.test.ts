@@ -153,6 +153,21 @@ describe("GitLabUtils.sanitizeGitLabMarkdown", () => {
       ].join("\n")
     );
   });
+
+  it("should truncate long descriptions", () => {
+    const result = GitLabUtils.sanitizeGitLabMarkdown("a".repeat(50_000));
+    expect(result).toBe("a".repeat(10_000));
+  });
+
+  it("should strip a comment left open by truncation", () => {
+    const md = "Before <!-- " + "a".repeat(20_000) + " -->";
+    expect(GitLabUtils.sanitizeGitLabMarkdown(md)).toBe("Before");
+  });
+
+  it("should return null for front matter left open by truncation", () => {
+    const md = "---\ntitle: " + "a".repeat(20_000) + "\n---\n# Content";
+    expect(GitLabUtils.sanitizeGitLabMarkdown(md)).toBeNull();
+  });
 });
 
 describe("GitLabUtils.parseUrl", () => {
@@ -389,6 +404,77 @@ describe("GitLabUtils.parseUrl", () => {
       const show = btoa(JSON.stringify({ full_path: "speak/purser", id: 1 }));
       const result = GitLabUtils.parseUrl(
         `https://gitlab.com/speak/purser/-/issues?show=${show}`
+      );
+      expect(result).toBeUndefined();
+    });
+  });
+
+  describe("group URLs", () => {
+    it("should parse a group work_items URL", () => {
+      const result = GitLabUtils.parseUrl(
+        "https://gitlab.com/groups/gitlab-org/-/work_items/1234"
+      );
+      expect(result).toEqual({
+        owner: "gitlab-org",
+        type: UnfurlResourceType.Issue,
+        scope: "group",
+        id: 1234,
+        url: "https://gitlab.com/groups/gitlab-org/-/work_items/1234",
+      });
+    });
+
+    it("should parse a nested group work_items URL", () => {
+      const result = GitLabUtils.parseUrl(
+        "https://gitlab.com/groups/gitlab-org/subgroup/-/work_items/5"
+      );
+      expect(result).toEqual({
+        owner: "gitlab-org/subgroup",
+        type: UnfurlResourceType.Issue,
+        scope: "group",
+        id: 5,
+        url: "https://gitlab.com/groups/gitlab-org/subgroup/-/work_items/5",
+      });
+    });
+
+    it("should parse a legacy group epics URL", () => {
+      const result = GitLabUtils.parseUrl(
+        "https://gitlab.com/groups/gitlab-org/-/epics/1234"
+      );
+      expect(result).toEqual({
+        owner: "gitlab-org",
+        type: UnfurlResourceType.Issue,
+        scope: "group",
+        id: 1234,
+        url: "https://gitlab.com/groups/gitlab-org/-/epics/1234",
+      });
+    });
+
+    it("should parse a group work_items URL with show parameter", () => {
+      const show = btoa(
+        JSON.stringify({ iid: "39", full_path: "gitlab-org", id: 1215135 })
+      );
+      const result = GitLabUtils.parseUrl(
+        `https://gitlab.com/groups/gitlab-org/-/work_items?show=${show}`
+      );
+      expect(result).toEqual({
+        owner: "gitlab-org",
+        type: UnfurlResourceType.Issue,
+        scope: "group",
+        id: 39,
+        url: `https://gitlab.com/groups/gitlab-org/-/work_items?show=${show}`,
+      });
+    });
+
+    it("should return undefined for an unsupported group resource", () => {
+      const result = GitLabUtils.parseUrl(
+        "https://gitlab.com/groups/gitlab-org/-/milestones/3"
+      );
+      expect(result).toBeUndefined();
+    });
+
+    it("should return undefined for a subgroup URL", () => {
+      const result = GitLabUtils.parseUrl(
+        "https://gitlab.com/groups/gitlab-org/subgroup"
       );
       expect(result).toBeUndefined();
     });

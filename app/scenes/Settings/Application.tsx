@@ -42,13 +42,17 @@ const LoadingState = observer(function LoadingState() {
   const { id } = useParams<{ id: string }>();
   const { oauthClients } = useStores();
   const oauthClient = oauthClients.get(id);
-  const { request } = useRequest(() => oauthClients.fetch(id));
+  const fetchOAuthClient = useCallback(
+    () => oauthClients.fetch(id),
+    [oauthClients, id]
+  );
+  const { request } = useRequest(fetchOAuthClient);
 
   useEffect(() => {
     if (!oauthClient) {
       void request();
     }
-  }, [oauthClient]);
+  }, [oauthClient, request]);
 
   if (!oauthClient) {
     return <LoadingIndicator />;
@@ -279,7 +283,7 @@ const Application = observer(function Application({ oauthClient }: Props) {
             name="clientSecret"
             label={t("OAuth client secret")}
             description={t(
-              "Store this value securely, do not expose it publicly"
+              "Store this value securely – do not expose it publicly"
             )}
           >
             <Input
@@ -288,7 +292,7 @@ const Application = observer(function Application({ oauthClient }: Props) {
               value={oauthClient.clientSecret}
               readOnly
             >
-              <Tooltip content={t("Rotate secret")} placement="top">
+              <Tooltip content={t("Rotate secret")}>
                 <NudeButton type="button" onClick={handleRotateSecret}>
                   <ReplaceIcon size={20} />
                 </NudeButton>

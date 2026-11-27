@@ -1,9 +1,8 @@
-import Router from "koa-router";
-import { isUndefined } from "es-toolkit/compat";
+import Router from "@koa/router";
 import type { FindOptions, WhereAttributeHash, WhereOptions } from "sequelize";
 import { Op } from "sequelize";
-import { subMinutes } from "date-fns";
 import { randomString } from "@shared/random";
+import { errToId } from "@shared/utils/error";
 import { QueryNotices, TeamPreference } from "@shared/types";
 import {
   AuthenticationError,
@@ -35,6 +34,7 @@ import {
 import type { APIContext } from "@server/types";
 import { RateLimiterStrategy } from "@server/utils/RateLimiter";
 import { getTeamFromContext } from "@server/utils/passport";
+import { QueryHelper } from "@server/storage/QueryHelper";
 import { navigationNodeToSitemap } from "@server/utils/sitemap";
 import pagination from "../middlewares/pagination";
 import * as T from "./schema";
@@ -55,12 +55,12 @@ router.post(
   async (ctx: APIContext<T.SharesInfoReq>) => {
     const { id, collectionId, documentId } = ctx.input.body;
     const { user } = ctx.state.auth;
-    const teamFromCtx = await getTeamFromContext(ctx, {
-      includeOAuthState: false,
-    });
 
     // only public link loads will send "id".
     if (id) {
+      const teamFromCtx = await getTeamFromContext(ctx, {
+        includeOAuthState: false,
+      });
       let { share, sharedTree, collection, document } = await loadPublicShare({
         id,
         collectionId,
@@ -70,12 +70,12 @@ router.post(
 
       // reload with membership scope if user is authenticated
       if (user) {
-        collection = collection
-          ? await Collection.findByPk(collection.id, { userId: user.id })
-          : null;
-        document = document
-          ? await Document.findByPk(document.id, { userId: user.id })
-          : null;
+        [collection, document] = await Promise.all([
+          collection
+            ? Collection.findByPk(collection.id, { userId: user.id })
+            : null,
+          document ? Document.findByPk(document.id, { userId: user.id }) : null,
+        ]);
       }
 
       const team = teamFromCtx?.id === share.teamId ? teamFromCtx : share.team;
@@ -103,7 +103,12 @@ router.post(
 
       ctx.body = {
         data: {
-          shares: [presentShare(share, user?.isAdmin ?? false)],
+          shares: [
+            presentShare(share, {
+              isAdmin: user?.isAdmin ?? false,
+              isPublic: cannot(user, "read", share),
+            }),
+          ],
           sharedTree,
           team: serializedTeam,
           collection: serializedCollection,
@@ -134,12 +139,14 @@ router.post(
 
       ctx.body = {
         data: {
-          shares: shares.map((s) => presentShare(s, user.isAdmin ?? false)),
+          shares: shares.map((s) =>
+            presentShare(s, { isAdmin: user.isAdmin ?? false })
+          ),
         },
         policies: presentPolicies(user, shares),
       };
     } catch (err) {
-      if (err instanceof Error && "id" in err && err.id === "not_found") {
+      if (errToId(err) === "not_found") {
         ctx.response.status = 204;
         return;
       }
@@ -170,9 +177,11 @@ router.post(
     };
 
     if (query) {
-      collectionWhere["$collection.name$"] = { [Op.iLike]: `%${query}%` };
+      collectionWhere["$collection.name$"] = {
+        [Op.iLike]: QueryHelper.likeContains(query),
+      };
       documentWhere["$document.title$"] = {
-        [Op.iLike]: `%${query}%`,
+        [Op.iLike]: QueryHelper.likeContains(query),
       };
     }
 
@@ -203,22 +212,18 @@ router.post(
           required: false,
         },
         {
-          model: Document,
+          // Memberships are needed to compute the share policies.
+          model: Document.scope([
+            "defaultScope",
+            { method: ["withMembership", user.id] },
+          ]),
           required: false,
           paranoid: true,
           as: "document",
-          include: [
-            {
-              model: Collection.scope({
-                method: ["withMembership", user.id],
-              }),
-              as: "collection",
-            },
-          ],
         },
         {
           model: User,
-          required: true,
+          required: false,
           as: "user",
         },
         {
@@ -242,7 +247,9 @@ router.post(
 
     ctx.body = {
       pagination: { ...ctx.state.pagination, total },
-      data: shares.map((share) => presentShare(share, user.isAdmin)),
+      data: shares.map((share) =>
+        presentShare(share, { isAdmin: user.isAdmin })
+      ),
       policies: presentPolicies(user, shares),
     };
   }
@@ -265,6 +272,7 @@ router.post(
       allowSubscriptions,
       showLastUpdated,
       showTOC,
+      expiresAt,
     } = ctx.input.body;
     const { user } = ctx.state.auth;
     authorize(user, "createShare", user.team);
@@ -309,6 +317,8 @@ router.post(
         allowSubscriptions,
         showLastUpdated,
         showTOC,
+        expiresAt:
+          expiresAt === undefined ? user.team.defaultShareExpiresAt : expiresAt,
         urlId,
       },
     });
@@ -350,6 +360,7 @@ router.post(
       allowSubscriptions,
       showLastUpdated,
       showTOC,
+      expiresAt,
       title,
       iconUrl,
     } = ctx.input.body;
@@ -364,46 +375,28 @@ router.post(
 
     authorize(user, "update", share);
 
-    if (published !== undefined) {
-      share.published = published;
-      if (published) {
-        share.includeChildDocuments = true;
-      }
+    // Publishing a share includes child documents unless specified otherwise.
+    if (published) {
+      share.includeChildDocuments = true;
     }
 
-    if (includeChildDocuments !== undefined) {
-      share.includeChildDocuments = includeChildDocuments;
-    }
-
-    if (!isUndefined(urlId)) {
-      share.urlId = urlId;
-    }
-
-    if (allowIndexing !== undefined) {
-      share.allowIndexing = allowIndexing;
-    }
-    if (allowSubscriptions !== undefined) {
-      share.allowSubscriptions = allowSubscriptions;
-    }
-    if (showLastUpdated !== undefined) {
-      share.showLastUpdated = showLastUpdated;
-    }
-    if (showTOC !== undefined) {
-      share.showTOC = showTOC;
-    }
-
-    if (!isUndefined(title)) {
-      share.title = title || null;
-    }
-
-    if (!isUndefined(iconUrl)) {
-      share.iconUrl = iconUrl || null;
-    }
+    share.fill({
+      published,
+      includeChildDocuments,
+      urlId,
+      allowIndexing,
+      allowSubscriptions,
+      showLastUpdated,
+      showTOC,
+      expiresAt,
+      title: title === "" ? null : title,
+      iconUrl: iconUrl === "" ? null : iconUrl,
+    });
 
     await share.saveWithCtx(ctx);
 
     ctx.body = {
-      data: presentShare(share, user.isAdmin),
+      data: presentShare(share, { isAdmin: user.isAdmin }),
       policies: presentPolicies(user, [share]),
     };
   }
@@ -417,7 +410,9 @@ router.post(
   async (ctx: APIContext<T.SharesRevokeReq>) => {
     const { id } = ctx.input.body;
     const { user } = ctx.state.auth;
-    const share = await Share.findByPk(id);
+    const share = await Share.scope({
+      method: ["withCollectionPermissions", user.id],
+    }).findByPk(id);
 
     if (!share?.collection && !share?.document) {
       throw NotFoundError();
@@ -511,8 +506,8 @@ router.post(
         existing.secret = randomString(32);
         existing.email = email;
         await existing.save({ transaction });
-      } else if (existing.createdAt > subMinutes(new Date(), 60)) {
-        // Recently created, not yet confirmed — don't spam
+      } else if (!existing.canResendConfirmation) {
+        // Confirmation was sent recently, not yet confirmed — don't spam
         ctx.body = { success: true };
         return;
       } else {
@@ -542,7 +537,7 @@ router.post(
       share.team?.getPreference(TeamPreference.PublicBranding) ?? false;
     await new ShareSubscriptionConfirmEmail({
       to: email,
-      documentTitle: document?.titleWithDefault ?? "",
+      documentTitle: document?.displayTitle ?? "",
       confirmUrl,
       teamName: usePublicBranding ? share.team?.name : undefined,
     }).schedule();
@@ -613,44 +608,76 @@ router.get(
   }
 );
 
+/**
+ * Marks the share subscription in the request as unsubscribed, if the token is
+ * valid.
+ *
+ * @param ctx The request context.
+ * @returns The updated subscription, or undefined if the token is not valid.
+ */
+const unsubscribeShare = async (ctx: APIContext<T.SharesUnsubscribeReq>) => {
+  const { id, token } = ctx.input.query;
+  const { transaction } = ctx.state;
+
+  const subscription = await ShareSubscription.findByPk(id, {
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+
+  if (!subscription) {
+    return;
+  }
+
+  const expectedToken =
+    ShareSubscription.generateUnsubscribeToken(subscription);
+
+  if (!safeEqual(token, expectedToken)) {
+    return;
+  }
+
+  subscription.unsubscribedAt = new Date();
+  await subscription.save({ transaction });
+  return subscription;
+};
+
 router.get(
   "shares.unsubscribe",
-  rateLimiter(RateLimiterStrategy.TenPerMinute),
   validate(T.SharesUnsubscribeSchema),
   transaction(),
   async (ctx: APIContext<T.SharesUnsubscribeReq>) => {
-    const { id, token, follow } = ctx.input.query;
-    const { transaction } = ctx.state;
+    const { follow } = ctx.input.query;
 
     // Anti-prefetch: prevent email clients from pre-fetching the link
     if (!follow) {
       return ctx.redirectOnClient(ctx.request.href + "&follow=true");
     }
 
-    const subscription = await ShareSubscription.findByPk(id, {
-      transaction,
-      lock: transaction.LOCK.UPDATE,
-    });
-
+    const subscription = await unsubscribeShare(ctx);
     if (!subscription) {
       ctx.redirect(`${env.URL}?notice=invalid-auth`);
       return;
     }
 
-    const expectedToken =
-      ShareSubscription.generateUnsubscribeToken(subscription);
-
-    if (!safeEqual(token, expectedToken)) {
-      ctx.redirect(`${env.URL}?notice=invalid-auth`);
-      return;
-    }
-
-    subscription.unsubscribedAt = new Date();
-    await subscription.save({ transaction });
-
     const share = await Share.findByPk(subscription.shareId);
     const shareUrl = share?.canonicalUrl ?? env.URL;
     ctx.redirect(`${shareUrl}?notice=${QueryNotices.Unsubscribed}`);
+  }
+);
+
+// Supports RFC 8058 one-click unsubscribe from the List-Unsubscribe header.
+router.post(
+  "shares.unsubscribe",
+  validate(T.SharesUnsubscribeSchema),
+  transaction(),
+  async (ctx: APIContext<T.SharesUnsubscribeReq>) => {
+    const subscription = await unsubscribeShare(ctx);
+    if (!subscription) {
+      throw AuthenticationError("Invalid unsubscribe token");
+    }
+
+    ctx.body = {
+      success: true,
+    };
   }
 );
 

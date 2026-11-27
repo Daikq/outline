@@ -1,7 +1,5 @@
-// import original module declarations
 import "styled-components";
 
-// and extend them!
 declare module "styled-components" {
   interface CodeTheme {
     code: string;
@@ -120,6 +118,7 @@ declare module "styled-components" {
     sidebarCollapsedWidth: number;
     sidebarMinWidth: number;
     sidebarMaxWidth: number;
+    sidebarResizeMinWidth: number;
   }
 
   export interface DefaultTheme

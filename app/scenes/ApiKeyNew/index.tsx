@@ -6,6 +6,7 @@ import styled from "styled-components";
 import { errToString } from "@shared/utils/error";
 import { ApiKeyValidation } from "@shared/validations";
 import Button from "~/components/Button";
+import ExpiryDatePicker from "~/components/ExpiryDatePicker";
 import Flex from "~/components/Flex";
 import Input from "~/components/Input";
 import type { Option } from "~/components/InputSelect";
@@ -14,7 +15,6 @@ import Text from "~/components/Text";
 import useStores from "~/hooks/useStores";
 import useUserLocale from "~/hooks/useUserLocale";
 import { dateToExpiry } from "~/utils/date";
-import ExpiryDatePicker from "./components/ExpiryDatePicker";
 import { ExpiryType, ExpiryValues, calculateExpiryDate } from "./utils";
 
 type Props = {
@@ -50,13 +50,19 @@ function ApiKeyNew({ onSubmit }: Props) {
     []
   );
 
-  const handleNameChange = React.useCallback((event) => {
-    setName(event.target.value);
-  }, []);
+  const handleNameChange = React.useCallback(
+    (event: React.ChangeEvent<HTMLInputElement>) => {
+      setName(event.target.value);
+    },
+    []
+  );
 
-  const handleScopeChange = React.useCallback((event) => {
-    setScope(event.target.value);
-  }, []);
+  const handleScopeChange = React.useCallback(
+    (event: React.ChangeEvent<HTMLInputElement>) => {
+      setScope(event.target.value);
+    },
+    []
+  );
 
   const handleExpiryTypeChange = React.useCallback((value: string) => {
     const expiry = value as ExpiryType;
@@ -77,7 +83,7 @@ function ApiKeyNew({ onSubmit }: Props) {
         await apiKeys.create({
           name,
           expiresAt: expiresAt?.toISOString(),
-          scope: scope ? scope.split(" ") : undefined,
+          scope: scope ? scope.split(/[\s,]+/).filter(Boolean) : undefined,
         });
         toast.success(
           t(
@@ -119,9 +125,8 @@ function ApiKeyNew({ onSubmit }: Props) {
         />
         <Text type="secondary" size="small" as="p">
           {t(
-            "Space-separated scopes restrict the access of this API key to specific parts of the API. Leave blank for full access"
+            "Space-separated scopes restrict the access of this API key to specific parts of the API. Leave blank for full access."
           )}
-          .
         </Text>
         <Flex align="center" gap={8}>
           <StyledExpirySelect
@@ -131,7 +136,7 @@ function ApiKeyNew({ onSubmit }: Props) {
             label={t("Expiration")}
           />
           {expiryType === ExpiryType.Custom ? (
-            <ExpiryDatePicker
+            <StyledExpiryDatePicker
               selectedDate={expiresAt}
               onSelect={handleSelectCustomDate}
             />
@@ -156,6 +161,10 @@ function ApiKeyNew({ onSubmit }: Props) {
 const StyledExpirySelect = styled(InputSelect)`
   width: 150px !important;
   margin-bottom: 16px;
+`;
+
+const StyledExpiryDatePicker = styled(ExpiryDatePicker)`
+  margin-top: 12px;
 `;
 
 const StyledExpiryText = styled(Text)`

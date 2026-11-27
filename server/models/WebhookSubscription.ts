@@ -4,6 +4,7 @@ import type {
   InferAttributes,
   InferCreationAttributes,
   InstanceUpdateOptions,
+  SaveOptions,
   Transaction,
 } from "sequelize";
 import {
@@ -25,13 +26,14 @@ import { Hour } from "@shared/utils/time";
 import { WebhookSubscriptionValidation } from "@shared/validations";
 import { ValidationError } from "@server/errors";
 import type { Event } from "@server/types";
+import { LockHelper } from "@server/storage/LockHelper";
+import { afterCommit } from "@server/storage/transaction";
 import { CacheHelper } from "@server/utils/CacheHelper";
 import { RedisPrefixHelper } from "@server/utils/RedisPrefixHelper";
 import Team from "./Team";
 import User from "./User";
 import ParanoidModel from "./base/ParanoidModel";
 import Encrypted from "./decorators/Encrypted";
-import Fix from "./decorators/Fix";
 import IsUrl from "./validators/IsUrl";
 import Length from "./validators/Length";
 import { randomString } from "@shared/random";
@@ -48,7 +50,6 @@ import { randomString } from "@shared/random";
   tableName: "webhook_subscriptions",
   modelName: "webhook_subscription",
 })
-@Fix
 class WebhookSubscription extends ParanoidModel<
   InferAttributes<WebhookSubscription>,
   Partial<InferCreationAttributes<WebhookSubscription>>
@@ -156,9 +157,20 @@ class WebhookSubscription extends ParanoidModel<
   // hooks
 
   @BeforeCreate
-  static async checkLimit(model: WebhookSubscription) {
+  static async checkLimit(model: WebhookSubscription, options: SaveOptions) {
+    const { transaction } = options;
+
+    // Serialize concurrent creation for the team, otherwise every request can
+    // read the same count and pass the check.
+    await LockHelper.acquire(
+      model.sequelize,
+      `webhookSubscriptions:${model.teamId}`,
+      transaction
+    );
+
     const count = await this.count({
       where: { teamId: model.teamId },
+      transaction,
     });
     if (count >= WebhookSubscriptionValidation.maxSubscriptions) {
       throw ValidationError(
@@ -175,21 +187,14 @@ class WebhookSubscription extends ParanoidModel<
     model: WebhookSubscription,
     options: { transaction?: Transaction | null }
   ) {
-    const invalidate = () =>
-      CacheHelper.removeData(
-        RedisPrefixHelper.getWebhookSubscriptionsKey(model.teamId)
-      );
-
     // Defer invalidation until after the transaction commits so that a rollback
     // does not leave the cache out of sync, and so a stale pre-commit read is
-    // not re-cached by a concurrent reader. Walk to the parent transaction when
-    // nested so the callback isn't lost when a savepoint releases.
-    if (options.transaction) {
-      const transaction = options.transaction.parent || options.transaction;
-      transaction.afterCommit(invalidate);
-    } else {
-      await invalidate();
-    }
+    // not re-cached by a concurrent reader.
+    await afterCommit(options.transaction, () =>
+      CacheHelper.removeData(
+        RedisPrefixHelper.getWebhookSubscriptionsKey(model.teamId)
+      )
+    );
   }
 
   // instance methods

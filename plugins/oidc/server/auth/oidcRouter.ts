@@ -1,17 +1,15 @@
 import passport from "@outlinewiki/koa-passport";
 import JWT from "jsonwebtoken";
 import type { Context, Request } from "koa";
-import type Router from "koa-router";
+import type Router from "@koa/router";
 import { get } from "es-toolkit/compat";
 import { toError } from "@shared/utils/error";
 import { slugifyDomain } from "@shared/utils/domains";
 import { parseEmail } from "@shared/utils/email";
+import { getSupportedLanguage } from "@shared/utils/language";
 import { isBase64Url } from "@shared/utils/urls";
 import accountProvisioner from "@server/commands/accountProvisioner";
-import {
-  OIDCMalformedUserInfoError,
-  AuthenticationError,
-} from "@server/errors";
+import { AuthenticationError } from "@server/errors";
 import Logger from "@server/logging/Logger";
 import passportMiddleware from "@server/middlewares/passport";
 import type { User } from "@server/models";
@@ -30,7 +28,9 @@ import {
 import config from "../../plugin.json";
 import env from "../env";
 import { OIDCStrategy } from "./OIDCStrategy";
+import { resolveProviderId } from "./resolveProviderId";
 import { createContext } from "@server/context";
+import { OIDCMalformedUserInfoError } from "../errors";
 
 export interface OIDCEndpoints {
   authorizationURL: string;
@@ -62,7 +62,7 @@ export function createOIDCRouter(
           callbackURL: `${env.URL}/auth/${config.id}.callback`,
           passReqToCallback: true,
           scope: env.OIDC_SCOPES,
-          // @ts-expect-error custom state store
+          // @ts-expect-error Strategy typings target Express and do not match koa-passport usage
           store: new StateStore(endpoints.pkce),
           state: true,
           pkce: endpoints.pkce ?? false,
@@ -112,6 +112,7 @@ export function createOIDCRouter(
                 return decoded as {
                   email?: string;
                   email_verified?: boolean | string;
+                  locale?: string;
                   preferred_username?: string;
                   sub?: string;
                 };
@@ -122,6 +123,7 @@ export function createOIDCRouter(
             })();
 
             const email = profile.email ?? token.email ?? null;
+            const language = getSupportedLanguage(profile.locale, token.locale);
 
             if (!email) {
               throw AuthenticationError(
@@ -145,27 +147,11 @@ export function createOIDCRouter(
               (await getUserFromOAuthState(context));
             const { domain } = parseEmail(email);
 
-            // Only a single OIDC provider is supported – find the existing, if any.
-            const authenticationProvider = team
-              ? ((await AuthenticationProvider.findOne({
-                  where: {
-                    name: "oidc",
-                    teamId: team.id,
-                    providerId: domain,
-                  },
-                })) ??
-                (await AuthenticationProvider.findOne({
-                  where: {
-                    name: "oidc",
-                    teamId: team.id,
-                  },
-                })))
-              : undefined;
-
-            // Derive a providerId from the OIDC location if there is no existing provider.
-            const oidcURL = new URL(endpoints.authorizationURL);
-            const providerId =
-              authenticationProvider?.providerId ?? oidcURL.hostname;
+            const providerId = await resolveProviderId(
+              team?.id,
+              new URL(endpoints.authorizationURL).hostname,
+              domain
+            );
 
             if (!domain) {
               throw OIDCMalformedUserInfoError();
@@ -174,7 +160,7 @@ export function createOIDCRouter(
             // remove the TLD and form a subdomain from the remaining
             const subdomain = slugifyDomain(domain);
 
-            // Claim name can be overriden using an env variable.
+            // Claim name can be overridden using an env variable.
             // Default is 'preferred_username' as per OIDC spec.
             // This will default to the profile.preferred_username, but will fall back to preferred_username from the id_token
             const username =
@@ -225,6 +211,7 @@ export function createOIDCRouter(
                 email,
                 emailVerified,
                 avatarUrl,
+                language,
               },
               authenticationProvider: {
                 name: config.id,
@@ -276,8 +263,11 @@ export function createOIDCRouter(
       scope,
     })(ctx, next);
   });
-  router.get(`${config.id}.callback`, passportMiddleware(config.id));
-  router.post(`${config.id}.callback`, passportMiddleware(config.id));
+  router.register(
+    `${config.id}.callback`,
+    ["get", "post"],
+    passportMiddleware(config.id)
+  );
 
   // Performs a spec-compliant RP-initiated logout against the provider's end
   // session endpoint. Passing `id_token_hint` identifies the session being

@@ -1,6 +1,7 @@
 import copy from "copy-to-clipboard";
 import { t } from "i18next";
 import type Token from "markdown-it/lib/token.mjs";
+import { chainCommands } from "prosemirror-commands";
 import { textblockTypeInputRule } from "prosemirror-inputrules";
 import type {
   NodeSpec,
@@ -15,7 +16,12 @@ import {
   PluginKey,
   TextSelection,
 } from "prosemirror-state";
-import { Decoration, DecorationSet, type EditorView } from "prosemirror-view";
+import {
+  Decoration,
+  DecorationSet,
+  type EditorView,
+  type NodeViewConstructor,
+} from "prosemirror-view";
 import type { Primitive } from "utility-types";
 import type { UserPreferences } from "../../types";
 import { isBrowser, isMac } from "../../utils/browser";
@@ -27,6 +33,9 @@ import {
   moveToPreviousNewline,
   outdentInCode,
   enterInCode,
+  backspaceInCode,
+  deleteInCode,
+  arrowLeftInCode,
   splitCodeBlockOnTripleBackticks,
 } from "../commands/codeFence";
 import { selectAll } from "../commands/selectAll";
@@ -37,11 +46,12 @@ import Mermaid, {
   type MermaidState,
 } from "../extensions/Mermaid";
 import {
+  codeLanguages,
   getRecentlyUsedCodeLanguage,
   setRecentlyUsedCodeLanguage,
 } from "../lib/code";
 import { isCode, isMermaid } from "../lib/isCode";
-import { isRemoteTransaction } from "../lib/multiplayer";
+import { isRemoteTransaction, mapDecorations } from "../lib/multiplayer";
 import { findBlockNodes } from "../queries/findChildren";
 import type { MarkdownSerializerState } from "../lib/markdown/serializer";
 import { escapeRawTableCell } from "../lib/markdown/tableCell";
@@ -53,6 +63,7 @@ import {
 import { EditorStyleHelper } from "../styles/EditorStyleHelper";
 import { getMarkRange } from "../queries/getMarkRange";
 import { isInCode } from "../queries/isInCode";
+import { CodeFenceView } from "./CodeFenceView";
 import Node from "./Node";
 
 const DEFAULT_LANGUAGE = "javascript";
@@ -63,13 +74,63 @@ const COLLAPSE_HEIGHT_RATIO = 0.5;
 /** Approximate rendered line height of a code block, in pixels. */
 const CODE_LINE_HEIGHT = 20;
 
+/**
+ * Fraction of the document text above which a code block is not
+ * auto-collapsed, as collapsing it would hide most of the document.
+ */
+const AUTO_COLLAPSE_MAX_DOC_RATIO = 0.5;
+
+const collapseKey = new PluginKey<CollapseState>("collapse-code-block");
+
+/**
+ * Reduce a language attribute or fence info string to a single safe token, so
+ * it cannot break the fence line when written back to markdown.
+ *
+ * @param language - the language attribute or fence info string.
+ * @returns the first whitespace-separated token with backticks removed.
+ */
+function sanitizeLanguage(language: string | null | undefined): string {
+  return String(language ?? "")
+    .replace(/`/g, "")
+    .trim()
+    .split(/\s/)[0];
+}
+
 interface CollapseState {
   /** Positions of code blocks taller than COLLAPSE_HEIGHT_RATIO of the viewport. */
   tallBlocks: Set<number>;
   /** Positions of code blocks currently collapsed by the user or auto-collapse. */
   collapsedBlocks: Set<number>;
-  /** Node decorations that add the `collapsed` CSS class. */
+  /** Node decorations that mark collapsible and collapsed blocks. */
   decorations: DecorationSet;
+}
+
+/**
+ * Expand the collapsed code block that contains a document position.
+ *
+ * @param pos - the document position inside the code block.
+ * @returns a command that expands the code block when it is collapsed.
+ */
+export function expandCodeBlockAt(pos: number): Command {
+  return (state, dispatch) => {
+    const $pos = state.doc.resolve(pos);
+    const codeBlock = findParentNodeClosestToPos($pos, isCode);
+    if (!codeBlock) {
+      return false;
+    }
+
+    const collapseState = collapseKey.getState(state);
+    if (!collapseState?.collapsedBlocks.has(codeBlock.pos)) {
+      return false;
+    }
+
+    dispatch?.(
+      state.tr
+        .setMeta(collapseKey, { expand: codeBlock.pos })
+        .setMeta("addToHistory", false)
+    );
+    return true;
+  };
 }
 
 /**
@@ -98,15 +159,39 @@ function findTallBlocks(doc: ProsemirrorNode): Set<number> {
 }
 
 /**
- * Build a CollapseState with node decorations for the collapsed class and
- * widget decorations for toggle buttons on all tall blocks.
+ * Find the tall code blocks that should start collapsed. A block that makes
+ * up the majority of the document text is left expanded.
+ *
+ * @param doc - the document to scan.
+ * @param tallBlocks - positions of tall code blocks in the document.
+ * @returns set of positions of code blocks to auto-collapse.
+ */
+function findAutoCollapsedBlocks(
+  doc: ProsemirrorNode,
+  tallBlocks: Set<number>
+): Set<number> {
+  const docLength = doc.textContent.length;
+  const collapsed = new Set<number>();
+  for (const pos of tallBlocks) {
+    const node = doc.nodeAt(pos);
+    if (!node || !isCode(node)) {
+      continue;
+    }
+    if (node.textContent.length <= docLength * AUTO_COLLAPSE_MAX_DOC_RATIO) {
+      collapsed.add(pos);
+    }
+  }
+  return collapsed;
+}
+
+/**
+ * Build a CollapseState with node decorations that mark tall blocks as
+ * collapsible and add the collapsed class to collapsed blocks.
  */
 function buildCollapseState(
   doc: ProsemirrorNode,
   tallBlocks: Set<number>,
-  collapsedBlocks: Set<number>,
-  expandLabel: string,
-  collapseLabel: string
+  collapsedBlocks: Set<number>
 ): CollapseState {
   const decorations: Decoration[] = [];
   for (const pos of tallBlocks) {
@@ -116,37 +201,12 @@ function buildCollapseState(
     }
 
     const isCollapsed = collapsedBlocks.has(pos);
-
-    if (isCollapsed) {
-      const totalLines = (node.textContent.match(/\n/g)?.length ?? 0) + 1;
-      const gutterWidth = String(totalLines).length;
-      const lineNumberText = Array.from({ length: totalLines }, (_, i) =>
-        String(i + 1).padStart(gutterWidth, " ")
-      ).join("\n");
-
-      decorations.push(
-        Decoration.node(
-          pos,
-          pos + node.nodeSize,
-          { class: "collapsed", "data-line-numbers": lineNumberText },
-          { collapsed: true }
-        )
-      );
-    }
-
-    const label = isCollapsed ? expandLabel : collapseLabel;
     decorations.push(
-      Decoration.widget(
+      Decoration.node(
+        pos,
         pos + node.nodeSize,
-        () => {
-          const button = document.createElement("button");
-          button.className = EditorStyleHelper.codeBlockToggle;
-          button.contentEditable = "false";
-          button.type = "button";
-          button.textContent = label;
-          return button;
-        },
-        { side: 1, key: `toggle-${pos}-${isCollapsed}` }
+        isCollapsed ? { class: "collapsed" } : {},
+        { collapsible: true, collapsed: isCollapsed }
       )
     );
   }
@@ -166,11 +226,6 @@ type CodeFenceOptions = {
 };
 
 export default class CodeFence extends Node<CodeFenceOptions> {
-  /** Plugin key for the collapse state, shared with the command. */
-  private static readonly collapseKey = new PluginKey<CollapseState>(
-    "collapse-code-block"
-  );
-
   get showLineNumbers(): boolean {
     return this.options.userPreferences?.codeBlockLineNumbers ?? true;
   }
@@ -184,7 +239,9 @@ export default class CodeFence extends Node<CodeFenceOptions> {
       attrs: {
         language: {
           default: DEFAULT_LANGUAGE,
-          validate: "string",
+          // Null is permitted as existing documents can contain code blocks
+          // written before a language was always recorded.
+          validate: "string|null",
         },
         wrap: {
           default: false,
@@ -224,11 +281,8 @@ export default class CodeFence extends Node<CodeFenceOptions> {
       toDOM: (node) => {
         const classes = [
           EditorStyleHelper.codeBlock,
-          node.attrs.wrap
-            ? "with-line-wrap"
-            : this.showLineNumbers
-              ? "with-line-numbers"
-              : "",
+          node.attrs.wrap ? "with-line-wrap" : "",
+          this.showLineNumbers ? "with-line-numbers" : "",
         ]
           .filter(Boolean)
           .join(" ");
@@ -256,29 +310,7 @@ export default class CodeFence extends Node<CodeFenceOptions> {
           ...attrs,
         });
       },
-      expandCodeBlockAt:
-        (pos: number): Command =>
-        (state, dispatch) => {
-          const $pos = state.doc.resolve(pos);
-          const codeBlock = findParentNodeClosestToPos($pos, isCode);
-          if (!codeBlock) {
-            return false;
-          }
-
-          const collapseState = CodeFence.collapseKey.getState(state);
-          if (!collapseState?.collapsedBlocks.has(codeBlock.pos)) {
-            return false;
-          }
-
-          if (dispatch) {
-            dispatch(
-              state.tr
-                .setMeta(CodeFence.collapseKey, { expand: codeBlock.pos })
-                .setMeta("addToHistory", false)
-            );
-          }
-          return true;
-        },
+      expandCodeBlockAt: (pos: number) => expandCodeBlockAt(pos),
       toggleCodeBlockCollapse: (): Command => (state, dispatch) => {
         const codeBlock = findParentNode(isCode)(state.selection);
         if (!codeBlock) {
@@ -288,7 +320,7 @@ export default class CodeFence extends Node<CodeFenceOptions> {
         if (dispatch) {
           dispatch(
             state.tr
-              .setMeta(CodeFence.collapseKey, {
+              .setMeta(collapseKey, {
                 toggle: codeBlock.pos,
               })
               .setMeta("addToHistory", false)
@@ -345,38 +377,45 @@ export default class CodeFence extends Node<CodeFenceOptions> {
         }
         return true;
       },
-      copyToClipboard: (): Command => (state, dispatch) => {
-        const codeBlock = findParentNode(isCode)(state.selection);
+      copyToClipboard:
+        (attrs?: { pos?: number }): Command =>
+        (state, dispatch) => {
+          const node =
+            attrs?.pos !== undefined ? state.doc.nodeAt(attrs.pos) : null;
+          const codeBlock =
+            node && isCode(node)
+              ? node
+              : findParentNode(isCode)(state.selection)?.node;
 
-        if (codeBlock) {
-          copy(codeBlock.node.textContent);
-          this.editor.props.onNotice?.(t("Copied to clipboard"));
-          return true;
-        }
+          if (codeBlock) {
+            copy(codeBlock.textContent);
+            this.editor.props.onNotice?.(t("Copied to clipboard"));
+            return true;
+          }
 
-        const { doc, tr } = state;
-        const range =
-          getMarkRange(
-            doc.resolve(state.selection.from),
-            this.editor.schema.marks.code_inline
-          ) ||
-          getMarkRange(
-            doc.resolve(state.selection.to),
-            this.editor.schema.marks.code_inline
-          );
+          const { doc, tr } = state;
+          const range =
+            getMarkRange(
+              doc.resolve(state.selection.from),
+              this.editor.schema.marks.code_inline
+            ) ||
+            getMarkRange(
+              doc.resolve(state.selection.to),
+              this.editor.schema.marks.code_inline
+            );
 
-        if (range) {
-          const $end = doc.resolve(range.to);
-          tr.setSelection(new TextSelection($end, $end));
-          dispatch?.(tr);
+          if (range) {
+            const $end = doc.resolve(range.to);
+            tr.setSelection(new TextSelection($end, $end));
+            dispatch?.(tr);
 
-          copy(tr.doc.textBetween(state.selection.from, state.selection.to));
-          this.editor.props.onNotice?.(t("Copied to clipboard"));
-          return true;
-        }
+            copy(tr.doc.textBetween(state.selection.from, state.selection.to));
+            this.editor.props.onNotice?.(t("Copied to clipboard"));
+            return true;
+          }
 
-        return false;
-      },
+          return false;
+        },
     };
   }
 
@@ -392,7 +431,9 @@ export default class CodeFence extends Node<CodeFenceOptions> {
       "Shift-Tab": outdentInCode,
       Tab: indentInCode,
       Enter: enterInCode,
-      Backspace: backspaceToParagraph(type),
+      Backspace: chainCommands(backspaceInCode, backspaceToParagraph(type)),
+      Delete: deleteInCode,
+      ArrowLeft: arrowLeftInCode,
       "Shift-Enter": newlineInCode,
       "Mod-a": selectAll(type),
       "Mod-]": indentInCode,
@@ -412,12 +453,12 @@ export default class CodeFence extends Node<CodeFenceOptions> {
 
   /** Plugins for collapsible code block behavior. */
   private collapsePlugins(): Plugin[] {
-    const collapseKey = CodeFence.collapseKey;
-    const build = (
-      doc: ProsemirrorNode,
-      tall: Set<number>,
-      collapsed: Set<number>
-    ) => buildCollapseState(doc, tall, collapsed, t("Expand"), t("Collapse"));
+    const createCodeFenceView: NodeViewConstructor = (
+      node,
+      _view,
+      _getPos,
+      decorations
+    ) => new CodeFenceView(node, decorations);
 
     return [
       // Main collapse plugin: manages state and decorations
@@ -426,9 +467,13 @@ export default class CodeFence extends Node<CodeFenceOptions> {
         state: {
           init: (_config, state) => {
             const tallBlocks = findTallBlocks(state.doc);
-            return build(state.doc, tallBlocks, new Set(tallBlocks));
+            return buildCollapseState(
+              state.doc,
+              tallBlocks,
+              findAutoCollapsedBlocks(state.doc, tallBlocks)
+            );
           },
-          apply: (tr, prev, _oldState, newState) => {
+          apply: (tr, prev, oldState, newState) => {
             const meta = tr.getMeta(collapseKey);
 
             // Toggle collapsed state
@@ -439,7 +484,7 @@ export default class CodeFence extends Node<CodeFenceOptions> {
               } else {
                 next.add(meta.toggle);
               }
-              return build(newState.doc, prev.tallBlocks, next);
+              return buildCollapseState(newState.doc, prev.tallBlocks, next);
             }
 
             // Expand a specific block (auto-expand on focus)
@@ -447,7 +492,7 @@ export default class CodeFence extends Node<CodeFenceOptions> {
               if (prev.collapsedBlocks.has(meta.expand)) {
                 const next = new Set(prev.collapsedBlocks);
                 next.delete(meta.expand);
-                return build(newState.doc, prev.tallBlocks, next);
+                return buildCollapseState(newState.doc, prev.tallBlocks, next);
               }
               return prev;
             }
@@ -459,21 +504,68 @@ export default class CodeFence extends Node<CodeFenceOptions> {
             if (tr.docChanged) {
               const tallBlocks = findTallBlocks(newState.doc);
               const collapsedBlocks = new Set<number>();
-              const isRemote = isRemoteTransaction(tr);
+              const isRemote = isRemoteTransaction(tr, newState);
+              const autoCollapsedBlocks = isRemote
+                ? findAutoCollapsedBlocks(newState.doc, tallBlocks)
+                : new Set<number>();
+              const previousBlockDecorations: Decoration[] = [];
+              for (const pos of prev.tallBlocks) {
+                const node = oldState.doc.nodeAt(pos);
+                if (!node || !isCode(node)) {
+                  continue;
+                }
 
-              const inverse = tr.mapping.invert();
+                previousBlockDecorations.push(
+                  Decoration.node(
+                    pos,
+                    pos + node.nodeSize,
+                    {},
+                    {
+                      collapsed: prev.collapsedBlocks.has(pos),
+                      trackedCodeBlock: true,
+                    }
+                  )
+                );
+              }
+
+              const mappedTallBlocks = new Set<number>();
+              const mappedCollapsedBlocks = new Set<number>();
+              const previousBlocks = DecorationSet.create(
+                oldState.doc,
+                previousBlockDecorations
+              );
+              for (const decoration of mapDecorations(
+                previousBlocks,
+                tr,
+                newState
+              ).find()) {
+                if (!decoration.spec.trackedCodeBlock) {
+                  continue;
+                }
+
+                mappedTallBlocks.add(decoration.from);
+                if (decoration.spec.collapsed) {
+                  mappedCollapsedBlocks.add(decoration.from);
+                }
+              }
+
               for (const pos of tallBlocks) {
-                const oldPos = inverse.map(pos);
-                if (isRemote && !prev.tallBlocks.has(oldPos)) {
-                  // Newly tall blocks start collapsed on load
-                  collapsedBlocks.add(pos);
-                } else if (prev.collapsedBlocks.has(oldPos)) {
+                if (!mappedTallBlocks.has(pos)) {
+                  // Newly tall blocks start collapsed only on load/remote sync
+                  if (autoCollapsedBlocks.has(pos)) {
+                    collapsedBlocks.add(pos);
+                  }
+                } else if (mappedCollapsedBlocks.has(pos)) {
                   // Preserve previous collapsed state
                   collapsedBlocks.add(pos);
                 }
               }
 
-              return build(newState.doc, tallBlocks, collapsedBlocks);
+              return buildCollapseState(
+                newState.doc,
+                tallBlocks,
+                collapsedBlocks
+              );
             }
 
             return prev;
@@ -482,6 +574,11 @@ export default class CodeFence extends Node<CodeFenceOptions> {
         props: {
           decorations(state) {
             return this.getState(state)?.decorations ?? DecorationSet.empty;
+          },
+          // Collapse applies to every code node type, see isCode.
+          nodeViews: {
+            code_fence: createCodeFenceView,
+            code_block: createCodeFenceView,
           },
         },
       }),
@@ -529,12 +626,9 @@ export default class CodeFence extends Node<CodeFenceOptions> {
                 return false;
               }
 
-              const codeBlockEl =
-                button.previousElementSibling?.classList.contains(
-                  EditorStyleHelper.codeBlock
-                )
-                  ? button.previousElementSibling
-                  : null;
+              const codeBlockEl = button.closest(
+                `.${EditorStyleHelper.codeBlock}`
+              );
               if (!codeBlockEl) {
                 return false;
               }
@@ -612,12 +706,7 @@ export default class CodeFence extends Node<CodeFenceOptions> {
         name: this.name,
         lineNumbers: this.showLineNumbers,
       }),
-      this.name === "code_fence"
-        ? Mermaid({
-            isDark: this.editor.props.theme.isDark,
-            editor: this.editor,
-          })
-        : undefined,
+      this.name === "code_fence" ? Mermaid({ editor: this.editor }) : undefined,
       new Plugin({
         key: new PluginKey("code-fence-split"),
         props: {
@@ -695,9 +784,17 @@ export default class CodeFence extends Node<CodeFenceOptions> {
 
   inputRules({ type }: { type: NodeType }) {
     return [
-      textblockTypeInputRule(/^```$/, type, () => ({
-        language: getRecentlyUsedCodeLanguage() ?? DEFAULT_LANGUAGE,
-      })),
+      textblockTypeInputRule(/^```([a-zA-Z0-9+#-]*)\s$/, type, (match) => {
+        const language = match[1].toLowerCase();
+        return {
+          language: Object.prototype.hasOwnProperty.call(
+            codeLanguages,
+            language
+          )
+            ? language
+            : (getRecentlyUsedCodeLanguage() ?? DEFAULT_LANGUAGE),
+        };
+      }),
     ];
   }
 
@@ -708,10 +805,17 @@ export default class CodeFence extends Node<CodeFenceOptions> {
       ? escapeRawTableCell(node.textContent)
       : node.textContent;
 
-    state.write("```" + (node.attrs.language || "") + "\n");
+    // The fence must be longer than any backtick run in the content, or the
+    // content could terminate the fence early when the markdown is parsed.
+    const backticks = content.match(/`{3,}/g);
+    const fence = "`".repeat(
+      backticks ? Math.max(...backticks.map((run) => run.length)) + 1 : 3
+    );
+
+    state.write(fence + sanitizeLanguage(node.attrs.language) + "\n");
     state.text(content, false);
     state.ensureNewLine();
-    state.write("```");
+    state.write(fence);
     state.closeBlock(node);
   }
 
@@ -722,7 +826,7 @@ export default class CodeFence extends Node<CodeFenceOptions> {
   parseMarkdown() {
     return {
       block: "code_block",
-      getAttrs: (tok: Token) => ({ language: tok.info }),
+      getAttrs: (tok: Token) => ({ language: sanitizeLanguage(tok.info) }),
       noCloseToken: true,
     };
   }

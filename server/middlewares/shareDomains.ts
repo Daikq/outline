@@ -9,7 +9,7 @@ export default function shareDomains() {
     const isCustomDomain = parseDomain(ctx.host).custom;
 
     if (env.isDevelopment || (isCustomDomain && env.isCloudHosted)) {
-      const share = await Share.unscoped().findOne({
+      const share = await Share.scope("notExpired").findOne({
         where: {
           domain: ctx.hostname,
           published: true,
@@ -17,6 +17,17 @@ export default function shareDomains() {
             [Op.is]: null,
           },
         },
+        include: [
+          {
+            association: "team",
+            required: true,
+            where: {
+              suspendedAt: {
+                [Op.is]: null,
+              },
+            },
+          },
+        ],
       });
       ctx.state.rootShare = share;
     }

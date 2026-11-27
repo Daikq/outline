@@ -1,12 +1,18 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import formidable from "formidable";
+import { errors as formidableErrors } from "formidable";
 import type Koa from "koa";
 import { escape, isNil, snakeCase } from "es-toolkit/compat";
 import env from "@server/env";
-import { ClientClosedRequestError, InternalError } from "@server/errors";
+import {
+  ClientClosedRequestError,
+  InternalError,
+  InvalidRequestError,
+  RequestTimeoutError,
+} from "@server/errors";
 import { requestErrorHandler } from "@server/logging/sentry";
+import { isQueryCanceledError } from "@server/storage/database";
 import type { AppContext } from "@server/types";
 
 let errorHtmlCache: Buffer | undefined;
@@ -22,16 +28,25 @@ export default function onerror(app: Koa) {
     err = wrapInNativeError(err);
 
     // Client aborted errors are a 500 by default, but 499 is more appropriate
-    if (err instanceof formidable.errors.FormidableError) {
-      if (err.internalCode === 1002) {
+    if (err instanceof formidableErrors.default) {
+      if (err.code === formidableErrors.aborted) {
         err = ClientClosedRequestError();
       }
     } else if (
+      // The connection ended part way through the request message.
       err.code === "HPE_INVALID_EOF_STATE" ||
+      // The client closed the connection before the response was sent.
       err.code === "ECONNRESET" ||
-      err.code === "EPIPE"
+      // The client closed the connection while the response was written.
+      err.code === "EPIPE" ||
+      // Raised by the body parser when the request stream was already destroyed.
+      err.type === "stream.not.readable"
     ) {
       err = ClientClosedRequestError();
+    } else if (isQueryCanceledError(err)) {
+      err = RequestTimeoutError();
+    } else if (isDecompressionError(err)) {
+      err = InvalidRequestError("Request body could not be decompressed");
     }
 
     // Push only errors explicitly marked for Sentry reporting.
@@ -44,10 +59,15 @@ export default function onerror(app: Koa) {
           !http.STATUS_CODES[err.status] ||
           err.status === 500));
 
+    // Errors raised by the application describe an expected condition, so their
+    // status and message are safe to send even when they are also reported.
+    const isKnownError =
+      typeof err.id === "string" && err.id !== "internal_error";
+
     if (shouldReport) {
       requestErrorHandler(err, this);
 
-      if (!(err instanceof InternalError)) {
+      if (!isKnownError) {
         if (env.ENVIRONMENT === "test") {
           // oxlint-disable-next-line no-console
           console.error(err);
@@ -57,12 +77,17 @@ export default function onerror(app: Koa) {
     }
 
     const headerSent = this.headerSent || !this.writable;
-    if (headerSent) {
-      err.headerSent = true;
-    }
 
     // Nothing we can do here other than delegate to the app-level handler and log.
     if (headerSent) {
+      err.headerSent = true;
+
+      // Nothing was written, so the status code is still Koa's placeholder 404 –
+      // correct it so that logging and tracing report the real outcome.
+      if (!this.headerSent && this.res && typeof err.status === "number") {
+        this.res.statusCode = err.status;
+      }
+
       return;
     }
 
@@ -92,6 +117,20 @@ export default function onerror(app: Koa) {
   return app;
 }
 
+/**
+ * Checks if an error was raised by zlib for malformed or truncated input.
+ *
+ * @param err the error to check.
+ * @returns true if the compressed data is invalid.
+ */
+function isDecompressionError(err: Error & { code?: unknown }) {
+  return (
+    err.code === "Z_DATA_ERROR" ||
+    err.code === "Z_BUF_ERROR" ||
+    (typeof err.code === "string" && err.code.startsWith("ERR__ERROR_FORMAT_"))
+  );
+}
+
 // oxlint-disable-next-line @typescript-eslint/no-explicit-any
 function wrapInNativeError(err: any): Error {
   // When dealing with cross-globals a normal `instanceof` check doesn't work properly.
@@ -108,7 +147,6 @@ function wrapInNativeError(err: any): Error {
   if (typeof err === "object") {
     try {
       errMsg = JSON.stringify(err);
-      // oxlint-disable-next-line no-empty
     } catch (_err) {
       // Ignore
     }

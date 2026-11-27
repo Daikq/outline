@@ -1,3 +1,5 @@
+import { isEqual, omit } from "es-toolkit/compat";
+import fastDeepEqual from "fast-deep-equal";
 import { Node, Fragment, type NodeType } from "prosemirror-model";
 import ukkonen from "ukkonen";
 import { updateYFragment, yDocToProsemirrorJSON } from "y-prosemirror";
@@ -6,12 +8,15 @@ import {
   ChangesetHelper,
   type ExtendedChange,
 } from "@shared/editor/lib/ChangesetHelper";
-import headingToSlug from "@shared/editor/lib/headingToSlug";
+import { HeadingSlugger } from "@shared/editor/lib/headingToSlug";
 import textBetween from "@shared/editor/lib/textBetween";
-import { EditorStyleHelper } from "@shared/editor/styles/EditorStyleHelper";
+import { withTrailingNode } from "@shared/editor/lib/trailingNode";
 import type { NavigationNode, ProsemirrorData } from "@shared/types";
-import { IconType, TextEditMode } from "@shared/types";
+import { DocumentPreference, IconType, TextEditMode } from "@shared/types";
 import { determineIconType } from "@shared/utils/icon";
+import { LineDiffHelper } from "@shared/utils/LineDiffHelper";
+import { ProsemirrorDataHelper } from "@shared/utils/ProsemirrorDataHelper";
+import type { CommentMark } from "@shared/utils/ProsemirrorHelper";
 import { parser, serializer, schema } from "@server/editor";
 import { ValidationError } from "@server/errors";
 import { addTags } from "@server/logging/tracer";
@@ -22,6 +27,9 @@ import type { MentionAttrs } from "./ProsemirrorHelper";
 import { ProsemirrorHelper } from "./ProsemirrorHelper";
 import { TextHelper } from "./TextHelper";
 
+/** The minimum width and height, in pixels, of an image used as a preview. */
+const previewImageMinSize = 100;
+
 /** Maps a range of text-content offsets to ProseMirror Fragment offsets. */
 interface InlineSegment {
   textFrom: number;
@@ -31,6 +39,9 @@ interface InlineSegment {
   /** Whether this segment is an atom node whose text length differs from nodeSize. */
   isAtom?: boolean;
 }
+
+/** The default number of milliseconds a Markdown diff can run before it stops. */
+const MarkdownDiffTimeout = 500;
 
 /** Context for a patch operation, shared across surgical patch methods. */
 interface PatchContext {
@@ -48,12 +59,12 @@ interface PatchContext {
   replacementText: string;
 }
 
-type HTMLOptions = {
+export type HTMLOptions = {
   /** Whether to include the document title in the generated HTML (defaults to true) */
   includeTitle?: boolean;
   /** Whether to include style tags in the generated HTML (defaults to true) */
   includeStyles?: boolean;
-  /** Whether to include the Mermaid script in the generated HTML (defaults to false) */
+  /** Whether to include the Mermaid diagram renderer in the generated HTML (defaults to false) */
   includeMermaid?: boolean;
   /** Whether to include the doctype,head, etc in the generated HTML (defaults to false) */
   includeHead?: boolean;
@@ -75,8 +86,36 @@ type HTMLOptions = {
 @trace()
 export class DocumentHelper {
   /**
+   * Returns all of the comment marks in the document. Results are memoized
+   * against the document body so that repeated calls for the same content do
+   * not reparse the document.
+   *
+   * @param document The document to read comment marks from
+   * @returns The comment marks in the document
+   */
+  static getCommentMarks(document: Document | Revision): CommentMark[] {
+    const key =
+      document.content ?? ("state" in document ? document.state : undefined);
+    if (!key) {
+      return ProsemirrorHelper.getComments(
+        DocumentHelper.toProsemirror(document)
+      );
+    }
+
+    let marks = DocumentHelper.commentMarksCache.get(key);
+    if (!marks) {
+      marks = ProsemirrorHelper.getComments(
+        DocumentHelper.toProsemirror(document)
+      );
+      DocumentHelper.commentMarksCache.set(key, marks);
+    }
+    return marks;
+  }
+
+  /**
    * Returns the document as a Prosemirror Node. This method uses the derived content if available
-   * then the collaborative state, otherwise it falls back to Markdown.
+   * then the collaborative state, otherwise it falls back to Markdown. Results are memoized
+   * against the content or state they were parsed from, so the returned node must not be mutated.
    *
    * @param document The document or revision to convert
    * @returns The document content as a Prosemirror Node
@@ -84,21 +123,51 @@ export class DocumentHelper {
   static toProsemirror(
     document: Document | Revision | Collection | ProsemirrorData
   ) {
-    if ("type" in document && document.type === "doc") {
-      return Node.fromJSON(schema, document);
-    }
-    if ("content" in document && document.content) {
-      return Node.fromJSON(schema, document.content);
-    }
-    if ("state" in document && document.state) {
-      const ydoc = new Y.Doc();
-      Y.applyUpdate(ydoc, document.state);
-      return Node.fromJSON(schema, yDocToProsemirrorJSON(ydoc, "default"));
+    const source =
+      "type" in document && document.type === "doc"
+        ? document
+        : "content" in document && document.content
+          ? document.content
+          : "state" in document && document.state
+            ? document.state
+            : undefined;
+
+    if (!source) {
+      const text =
+        document instanceof Collection ? document.description : document.text;
+      return parser.parse(text ?? "") || Node.fromJSON(schema, {});
     }
 
-    const text =
-      document instanceof Collection ? document.description : document.text;
-    return parser.parse(text ?? "") || Node.fromJSON(schema, {});
+    let node = DocumentHelper.prosemirrorCache.get(source);
+    if (!node) {
+      if (source instanceof Uint8Array) {
+        const ydoc = new Y.Doc();
+        Y.applyUpdate(ydoc, source);
+        node = Node.fromJSON(schema, yDocToProsemirrorJSON(ydoc, "default"));
+      } else {
+        node = Node.fromJSON(schema, source);
+      }
+      DocumentHelper.prosemirrorCache.set(source, node);
+    }
+    return node;
+  }
+
+  /**
+   * Returns the collaborative state for a document. Documents that have never been opened in a
+   * collaborative session have no state, in which case one is derived from the content, falling
+   * back to Markdown.
+   *
+   * @param document The document to convert
+   * @returns The collaborative state
+   */
+  static toState(document: Document): Uint8Array {
+    if (document.state) {
+      return document.state;
+    }
+
+    return ProsemirrorHelper.toState(
+      ProsemirrorHelper.toYDoc(document.content ?? document.text ?? "")
+    );
   }
 
   /**
@@ -123,7 +192,7 @@ export class DocumentHelper {
     }
   ): Promise<ProsemirrorData> {
     let doc: Node | null;
-    let data;
+    let data: ProsemirrorData;
 
     if ("content" in document && document.content) {
       // Optimized path for documents with content available and no transformation required.
@@ -152,7 +221,7 @@ export class DocumentHelper {
         options.signedUrls
       );
     } else {
-      data = doc?.toJSON() ?? {};
+      data = doc?.toJSON() ?? ProsemirrorDataHelper.getEmpty();
     }
 
     if (options?.internalUrlBase) {
@@ -205,40 +274,34 @@ export class DocumentHelper {
 
     const node = DocumentHelper.toProsemirror(document);
 
-    // Headings are always top-level nodes, so iterating the document's direct
-    // children is sufficient to locate the section.
     const children: Node[] = [];
     node.content.forEach((child) => children.push(child));
 
-    const previouslySeen: Record<string, number> = {};
+    // Nested headings (eg. in tables) affect the numbering of duplicates, so
+    // every heading is visited, but a section can only start at a top-level one.
+    const slugger = new HeadingSlugger();
     let startIndex = -1;
-    let level = 0;
-
-    for (let i = 0; i < children.length; i++) {
-      const child = children[i];
-      if (child.type.name !== "heading") {
-        continue;
+    node.forEach((child, _offset, index) => {
+      if (startIndex !== -1) {
+        return;
       }
-
-      // Calculate the heading id using the same de-duplication logic as the
-      // editor so that anchors to repeated headings resolve correctly.
-      const slug = headingToSlug(child);
-      const headingId =
-        previouslySeen[slug] > 0
-          ? headingToSlug(child, previouslySeen[slug])
-          : slug;
-      previouslySeen[slug] =
-        previouslySeen[slug] !== undefined ? previouslySeen[slug] + 1 : 1;
-
-      if (startIndex === -1 && headingId === id) {
-        startIndex = i;
-        level = child.attrs.level;
+      if (child.type.name === "heading") {
+        if (slugger.slug(child) === id) {
+          startIndex = index;
+        }
+        return;
       }
-    }
+      child.descendants((nested) => {
+        if (nested.type.name === "heading") {
+          slugger.slug(nested);
+        }
+      });
+    });
 
     if (startIndex === -1) {
       return undefined;
     }
+    const level = children[startIndex].attrs.level;
 
     const sectionNodes: Node[] = [children[startIndex]];
     for (let i = startIndex + 1; i < children.length; i++) {
@@ -261,6 +324,42 @@ export class DocumentHelper {
   }
 
   /**
+   * Returns the source of the first image in the document that is larger than
+   * the minimum preview size. Images without a stored size are skipped, so
+   * small images such as icons are not used.
+   *
+   * @param document the document, revision or prosemirror data to read.
+   * @returns the image source, or undefined if there is no suitable image.
+   */
+  static getPreviewImage(
+    document: Document | Revision | ProsemirrorData
+  ): string | undefined {
+    const node = DocumentHelper.toProsemirror(document);
+    let src: string | undefined;
+
+    node.descendants((child) => {
+      if (src) {
+        return false;
+      }
+      const { attrs } = child;
+      if (
+        child.type.name === "image" &&
+        typeof attrs.src === "string" &&
+        attrs.src &&
+        typeof attrs.width === "number" &&
+        typeof attrs.height === "number" &&
+        attrs.width > previewImageMinSize &&
+        attrs.height > previewImageMinSize
+      ) {
+        src = attrs.src;
+      }
+      return true;
+    });
+
+    return src;
+  }
+
+  /**
    * Returns the document as Markdown. This is a lossy conversion and should only be used for export.
    *
    * @param document The document or revision to convert
@@ -276,6 +375,12 @@ export class DocumentHelper {
       signedUrls?: number;
       /** The team context */
       teamId?: string;
+      /**
+       * Whether the Markdown is leaving Outline, in which case portable
+       * CommonMark is written in place of Outline's internal representation
+       * (default: false)
+       */
+      commonMark?: boolean;
     }
   ) {
     let node = DocumentHelper.toProsemirror(document);
@@ -290,7 +395,7 @@ export class DocumentHelper {
     }
 
     const text = serializer
-      .serialize(node)
+      .serialize(node, { commonMark: options?.commonMark })
       .replace(/(^|\n)\\(\n|$)/g, "\n\n")
       .trim();
 
@@ -322,6 +427,15 @@ export class DocumentHelper {
     options?: HTMLOptions
   ) {
     const node = DocumentHelper.toProsemirror(model);
+    // Heading numbering is a preference of the document, which a revision
+    // inherits from the document it belongs to.
+    const document =
+      model instanceof Document
+        ? model
+        : model instanceof Revision
+          ? await model.$get("document")
+          : null;
+
     let output = await ProsemirrorHelper.toHTML(node, {
       title:
         options?.includeTitle !== false
@@ -336,6 +450,7 @@ export class DocumentHelper {
       baseUrl: options?.baseUrl,
       changes: options?.changes,
       cspNonce: options?.cspNonce,
+      headingPrefix: document?.getPreference(DocumentPreference.HeadingPrefix),
     });
 
     addTags({
@@ -345,9 +460,7 @@ export class DocumentHelper {
 
     if (options?.signedUrls) {
       const teamId =
-        model instanceof Collection || model instanceof Document
-          ? model.teamId
-          : (await model.$get("document"))?.teamId;
+        model instanceof Collection ? model.teamId : document?.teamId;
 
       if (!teamId) {
         return output;
@@ -361,6 +474,23 @@ export class DocumentHelper {
     }
 
     return output;
+  }
+
+  /**
+   * Returns the document or collection as static HTML with its title. The
+   * output is rendered from the schema without node components or styles.
+   *
+   * @param model The document or collection to convert.
+   * @returns The title and content as a HTML string.
+   */
+  static async toStaticHTML(model: Document | Collection) {
+    return ProsemirrorHelper.toStaticHTML(DocumentHelper.toProsemirror(model), {
+      title: model instanceof Collection ? model.name : model.title,
+      headingPrefix:
+        model instanceof Document
+          ? model.getPreference(DocumentPreference.HeadingPrefix)
+          : undefined,
+    });
   }
 
   /**
@@ -423,154 +553,32 @@ export class DocumentHelper {
   }
 
   /**
-   * Generates a compact HTML diff between documents or revisions, the
-   * diff is reduced up to show only the parts of the document that changed and
-   * the immediate context. Breaks in the diff are denoted with
-   * "div.diff-context-break" nodes.
+   * Generates a unified line diff between the Markdown of two documents or
+   * revisions. Lines are copied verbatim from the Markdown that patch edits
+   * search, so they can be used directly to find text in the document.
    *
-   * @param before The before document
-   * @param after The after document
-   * @param options Options passed to HTML generation
-   * @returns The diff as a HTML string
+   * @param before The before document, or null to treat it as empty.
+   * @param after The after document.
+   * @param options.context The number of unchanged lines around each change.
+   * @param options.timeout The number of milliseconds the diff can run.
+   * @returns The diff hunks, an empty string when the Markdown is identical,
+   * or undefined when the diff did not complete in the time limit.
    */
-  static async toEmailDiff(
+  static toMarkdownDiff(
     before: Document | Revision | null,
-    after: Revision,
-    options?: HTMLOptions
-  ) {
-    if (!before) {
-      return "";
-    }
+    after: Document | Revision,
+    options: { context?: number; timeout?: number } = {}
+  ): string | undefined {
+    // Patch edits match against the raw serializer output, so it is not normalized.
+    const toText = (document: Document | Revision | null) =>
+      document
+        ? serializer.serialize(DocumentHelper.toProsemirror(document))
+        : "";
 
-    const html = await DocumentHelper.diff(before, after, options);
-    // Loaded lazily to keep jsdom off the startup path — only HTML export needs it.
-    const { JSDOM } = await import("jsdom");
-    const dom = new JSDOM(html);
-    const doc = dom.window.document;
-
-    const containsDiffElement = (node: Element | null) => {
-      if (!node) {
-        return false;
-      }
-
-      const diffClasses = [
-        EditorStyleHelper.diffInsertion,
-        EditorStyleHelper.diffDeletion,
-        EditorStyleHelper.diffModification,
-        EditorStyleHelper.diffNodeInsertion,
-        EditorStyleHelper.diffNodeDeletion,
-        EditorStyleHelper.diffNodeModification,
-      ];
-
-      return diffClasses.some(
-        (className) =>
-          node.classList.contains(className) ||
-          node.querySelector(`.${className}`)
-      );
-    };
-
-    // The diffing lib isn't able to catch all changes currently, e.g. changing
-    // the type of a mark will result in an empty diff.
-    // see: https://github.com/tnwinc/htmldiff.js/issues/10
-    if (!containsDiffElement(doc.querySelector("#content"))) {
-      return;
-    }
-
-    // We use querySelectorAll to get a static NodeList as we'll be modifying
-    // it as we iterate, rather than getting content.childNodes.
-    const contents = doc.querySelectorAll("#content > *");
-    let previousNodeRemoved = false;
-    let previousDiffClipped = false;
-
-    const br = doc.createElement("div");
-    br.innerHTML = "…";
-    br.className = "diff-context-break";
-
-    for (const childNode of contents) {
-      // If the block node contains a diff tag then we want to keep it
-      if (containsDiffElement(childNode as Element)) {
-        if (previousNodeRemoved && previousDiffClipped) {
-          childNode.parentElement?.insertBefore(br.cloneNode(true), childNode);
-        }
-        previousNodeRemoved = false;
-        previousDiffClipped = true;
-
-        // Special case for largetables, as this block can get very large we
-        // want to clip it to only the changed rows and surrounding context.
-        if (childNode.classList.contains(EditorStyleHelper.table)) {
-          const rows = childNode.querySelectorAll("tr");
-          if (rows.length < 3) {
-            continue;
-          }
-
-          let previousRowRemoved = false;
-          let previousRowDiffClipped = false;
-
-          for (const row of rows) {
-            if (containsDiffElement(row)) {
-              const cells = row.querySelectorAll("td");
-              if (previousRowRemoved && previousRowDiffClipped) {
-                const tr = doc.createElement("tr");
-                const br = doc.createElement("td");
-                br.colSpan = cells.length;
-                br.innerHTML = "…";
-                br.className = "diff-context-break";
-                tr.appendChild(br);
-                childNode.parentElement?.insertBefore(tr, childNode);
-              }
-              previousRowRemoved = false;
-              previousRowDiffClipped = true;
-              continue;
-            }
-
-            if (containsDiffElement(row.nextElementSibling)) {
-              previousRowRemoved = false;
-              continue;
-            }
-
-            if (containsDiffElement(row.previousElementSibling)) {
-              previousRowRemoved = false;
-              continue;
-            }
-
-            previousRowRemoved = true;
-            row.remove();
-          }
-        }
-
-        continue;
-      }
-
-      // If the block node does not contain a diff tag and the previous
-      // block node did not contain a diff tag then remove the previous.
-      if (
-        childNode.nodeName === "P" &&
-        childNode.textContent &&
-        childNode.nextElementSibling?.nodeName === "P" &&
-        containsDiffElement(childNode.nextElementSibling)
-      ) {
-        if (previousDiffClipped) {
-          childNode.parentElement?.insertBefore(br.cloneNode(true), childNode);
-        }
-        previousNodeRemoved = false;
-        continue;
-      }
-      if (
-        childNode.nodeName === "P" &&
-        childNode.textContent &&
-        childNode.previousElementSibling?.nodeName === "P" &&
-        containsDiffElement(childNode.previousElementSibling)
-      ) {
-        previousNodeRemoved = false;
-        continue;
-      }
-      previousNodeRemoved = true;
-      childNode.remove();
-    }
-
-    const head = doc.querySelector("head");
-    const body = doc.querySelector("body");
-    return `${head?.innerHTML} ${body?.innerHTML}`;
+    return LineDiffHelper.unified(toText(before), toText(after), {
+      context: options.context ?? 2,
+      timeout: options.timeout ?? MarkdownDiffTimeout,
+    });
   }
 
   /**
@@ -582,14 +590,19 @@ export class DocumentHelper {
    * @param text The markdown to apply
    * @param editMode The edit mode to use: "replace" (default), "append", "prepend", or "patch"
    * @param findText The markdown text to find when using "patch" edit mode
+   * @param actorId the authenticated writer to attribute new mentions to.
    * @returns The document
    */
   static applyMarkdownToDocument(
     document: Document,
     text: string,
     editMode: TextEditMode = TextEditMode.Replace,
-    findText?: string
+    findText?: string,
+    actorId?: string
   ) {
+    const previousDoc = actorId
+      ? DocumentHelper.toProsemirror(document)
+      : undefined;
     let doc: Node;
 
     if (editMode === TextEditMode.Patch) {
@@ -692,7 +705,7 @@ export class DocumentHelper {
       const firstChild = existingDoc.firstChild;
 
       if (
-        !text.match(/\n\s*$/) &&
+        !text.slice(text.trimEnd().length).includes("\n") &&
         lastChild &&
         firstChild &&
         lastChild.type.name === "paragraph" &&
@@ -714,8 +727,16 @@ export class DocumentHelper {
       doc = parser.parse(text);
     }
 
-    document.content = doc.toJSON();
+    if (actorId) {
+      doc = ProsemirrorHelper.assignMentionActors(doc, actorId, previousDoc);
+    }
+    doc = ProsemirrorHelper.assignMissingIds(doc);
     document.text = serializer.serialize(doc);
+
+    // Match the editor's normalized form, so open editors do not write their
+    // own repairs back in response to this change.
+    doc = withTrailingNode(doc);
+    document.content = doc.toJSON();
 
     if (document.state) {
       const ydoc = new Y.Doc();
@@ -765,31 +786,36 @@ export class DocumentHelper {
       return undefined;
     }
 
-    const patchedBlock = DocumentHelper.patchNode(blockNode, patch);
+    const patchedBlocks = DocumentHelper.patchNode(blockNode, patch);
 
-    if (!patchedBlock) {
+    if (!patchedBlocks) {
       return undefined;
     }
 
     const before = existingDoc.content.cut(0, pmFrom);
     const after = existingDoc.content.cut(pmTo);
-    return existingDoc.copy(
-      before.append(Fragment.from(patchedBlock)).append(after)
-    );
+    return existingDoc.copy(before.append(patchedBlocks).append(after));
   }
 
   /**
    * Recursively patch a single node. For textblocks, performs an inline
-   * replacement. For container nodes, serializes children to find which
-   * child contains the match, patches that child, and preserves siblings.
+   * replacement. For container nodes, re-parses the container markdown with
+   * the modification applied and preserves rich content in unchanged
+   * children. The replacement may split the container or introduce blocks
+   * that cannot live inside it, so the result is a fragment of one or more
+   * top-level blocks.
    *
    * @param node The node to patch.
    * @param patch The patch context.
-   * @returns The patched node, or undefined to fall back.
+   * @returns The blocks that replace the node, or undefined to fall back.
    */
-  private static patchNode(node: Node, patch: PatchContext): Node | undefined {
+  private static patchNode(
+    node: Node,
+    patch: PatchContext
+  ): Fragment | undefined {
     if (node.isTextblock) {
-      return DocumentHelper.tryInlinePatch(node, patch);
+      const patched = DocumentHelper.tryInlinePatch(node, patch);
+      return patched ? Fragment.from(patched) : undefined;
     }
 
     const {
@@ -813,23 +839,90 @@ export class DocumentHelper {
       replacementText +
       containerMd.slice(localEnd);
 
-    const parsed = parser.parse(modifiedMd.replace(/^\n+/, ""));
-    const newContainer = DocumentHelper.findChildOfType(parsed, node.type);
+    const parsed = DocumentHelper.joinAdjacentLists(
+      parser.parse(modifiedMd.replace(/^\n+/, ""))
+    );
+    const blocks = DocumentHelper.childrenOf(parsed);
+    const containerIndex = blocks.findIndex(
+      (child) => child.type === node.type
+    );
 
-    if (!newContainer) {
+    // The container itself is gone, there is no rich content to preserve so
+    // the plain region re-parse in the caller is sufficient.
+    if (containerIndex === -1) {
       return undefined;
     }
 
     // Parse the original (unmodified) container markdown to get a round-trip
     // baseline. This lets mergeNodes distinguish attrs that were intentionally
     // changed by the modification from attrs lost during markdown round-trip.
-    const originalParsed = parser.parse(containerMd.replace(/^\n+/, ""));
+    const originalParsed = DocumentHelper.joinAdjacentLists(
+      parser.parse(containerMd.replace(/^\n+/, ""))
+    );
     const roundTripped = DocumentHelper.findChildOfType(
       originalParsed,
       node.type
     );
 
-    return DocumentHelper.mergeNodes(node, newContainer, roundTripped);
+    blocks[containerIndex] = DocumentHelper.mergeNodes(
+      node,
+      blocks[containerIndex],
+      roundTripped
+    );
+
+    return Fragment.from(blocks);
+  }
+
+  /**
+   * Join adjacent lists of the same kind into one, at every depth. Markdown
+   * starts a new list when the marker or delimiter changes, but the
+   * serializer normalizes both so such a change inside a patch must not split
+   * the list. The start number of a split fragment only continues the
+   * numbering, so it is ignored; lists that differ in any other attr, such
+   * as a numeric list next to an alpha list, are kept separate.
+   *
+   * @param node The parsed node.
+   * @returns The node with adjacent matching lists joined.
+   */
+  private static joinAdjacentLists(node: Node): Node {
+    if (node.isTextblock || node.isLeaf) {
+      return node;
+    }
+
+    const isSameList = (a: Node, b: Node) =>
+      a.type === b.type &&
+      a.type.isInGroup("list") &&
+      isEqual(omit(a.attrs, ["order"]), omit(b.attrs, ["order"]));
+
+    const children = DocumentHelper.childrenOf(node).reduce<Node[]>(
+      (joined, child) => {
+        const current = DocumentHelper.joinAdjacentLists(child);
+        const previous = joined[joined.length - 1];
+        if (previous && isSameList(previous, current)) {
+          joined[joined.length - 1] = previous.copy(
+            previous.content.append(current.content)
+          );
+        } else {
+          joined.push(current);
+        }
+        return joined;
+      },
+      []
+    );
+
+    return node.copy(Fragment.from(children));
+  }
+
+  /**
+   * Collect the direct children of a node into an array.
+   *
+   * @param node The parent node.
+   * @returns The child nodes in document order.
+   */
+  private static childrenOf(node: Node): Node[] {
+    const children: Node[] = [];
+    node.forEach((child: Node) => children.push(child));
+    return children;
   }
 
   /**
@@ -840,13 +933,7 @@ export class DocumentHelper {
    * @returns The first matching child, or undefined.
    */
   private static findChildOfType(doc: Node, type: NodeType): Node | undefined {
-    let result: Node | undefined;
-    doc.forEach((child: Node) => {
-      if (child.type === type && !result) {
-        result = child;
-      }
-    });
-    return result;
+    return DocumentHelper.childrenOf(doc).find((child) => child.type === type);
   }
 
   /**
@@ -854,6 +941,9 @@ export class DocumentHelper {
    * content is unchanged are kept from the original (preserving attributes
    * that cannot be represented in markdown, such as comment marks or
    * highlight colors). Children whose content changed use the updated version.
+   * Children may have been added or removed; the runs at the start and end
+   * that match the round-trip baseline anchor the merge so only the changed
+   * middle is compared pairwise.
    *
    * @param original The original node with rich content to preserve.
    * @param updated The re-parsed node with the modification applied.
@@ -870,16 +960,76 @@ export class DocumentHelper {
       return updated;
     }
 
-    const oldChildren: Node[] = [];
-    const newChildren: Node[] = [];
-    const rtChildren: Node[] = [];
-    original.forEach((child: Node) => oldChildren.push(child));
-    updated.forEach((child: Node) => newChildren.push(child));
-    roundTripped?.forEach((child: Node) => rtChildren.push(child));
+    const oldChildren = DocumentHelper.childrenOf(original);
+    const newChildren = DocumentHelper.childrenOf(updated);
+    const rtChildren = roundTripped
+      ? DocumentHelper.childrenOf(roundTripped)
+      : [];
 
-    // If structure changed significantly, use the fully re-parsed version.
+    // Children that equal the round-trip baseline were not touched by the
+    // patch. Only align on them when the baseline mirrors the original.
+    const maxShared =
+      rtChildren.length === oldChildren.length
+        ? Math.min(oldChildren.length, newChildren.length)
+        : 0;
+
+    let prefix = 0;
+    while (prefix < maxShared && newChildren[prefix].eq(rtChildren[prefix])) {
+      prefix++;
+    }
+
+    let suffix = 0;
+    while (
+      suffix < maxShared - prefix &&
+      newChildren[newChildren.length - 1 - suffix].eq(
+        rtChildren[rtChildren.length - 1 - suffix]
+      )
+    ) {
+      suffix++;
+    }
+
+    const merged = [
+      ...oldChildren.slice(0, prefix),
+      ...DocumentHelper.mergeChildren(
+        oldChildren.slice(prefix, oldChildren.length - suffix),
+        newChildren.slice(prefix, newChildren.length - suffix),
+        rtChildren.slice(prefix, rtChildren.length - suffix)
+      ),
+      ...oldChildren.slice(oldChildren.length - suffix),
+    ];
+
+    // Merge container attrs so markdown-driven changes (e.g. ordered list
+    // order/listStyle) are applied while preserving non-markdown attrs.
+    const mergedAttrs = DocumentHelper.mergeAttrs(
+      original,
+      updated,
+      roundTripped
+    );
+
+    return original.type.create(
+      mergedAttrs,
+      Fragment.from(merged),
+      original.marks
+    );
+  }
+
+  /**
+   * Merge two child lists pairwise. When the lists differ in length or a
+   * pair differs in type there is no positional correspondence, so the
+   * re-parsed children are used as-is.
+   *
+   * @param oldChildren The original children with rich content to preserve.
+   * @param newChildren The re-parsed children with the modification applied.
+   * @param rtChildren The original children after a markdown round-trip.
+   * @returns The merged children.
+   */
+  private static mergeChildren(
+    oldChildren: Node[],
+    newChildren: Node[],
+    rtChildren: Node[]
+  ): Node[] {
     if (oldChildren.length !== newChildren.length) {
-      return updated;
+      return newChildren;
     }
 
     const merged: Node[] = [];
@@ -889,7 +1039,7 @@ export class DocumentHelper {
       const rtChild = rtChildren[i];
 
       if (oldChild.type !== newChild.type) {
-        return updated;
+        return newChildren;
       }
 
       const textSame = oldChild.textContent === newChild.textContent;
@@ -928,19 +1078,7 @@ export class DocumentHelper {
       }
     }
 
-    // Merge container attrs so markdown-driven changes (e.g. ordered list
-    // order/listStyle) are applied while preserving non-markdown attrs.
-    const mergedAttrs = DocumentHelper.mergeAttrs(
-      original,
-      updated,
-      roundTripped
-    );
-
-    return original.type.create(
-      mergedAttrs,
-      Fragment.from(merged),
-      original.marks
-    );
+    return merged;
   }
 
   /**
@@ -1083,12 +1221,50 @@ export class DocumentHelper {
       return undefined;
     }
 
-    // Parse the replacement markdown and extract inline content only when it
-    // resolves to a single textblock. Multi-block or non-textblock content
-    // should fall back to block-level replacement rather than being silently
-    // truncated during inline patching. Markdown parsing can trim whitespace,
-    // so when the parsed result is plain text we use the raw replacement
-    // string to preserve exact whitespace.
+    const replacementContent = DocumentHelper.inlineReplacementContent(
+      blockNode,
+      replacementText
+    );
+
+    if (!replacementContent) {
+      return undefined;
+    }
+
+    // Splice: keep inline content before match + replacement + after match.
+    const inlineBefore = blockNode.content.cut(0, pmInlineFrom);
+    const inlineAfter = blockNode.content.cut(pmInlineTo);
+    const content = inlineBefore.append(replacementContent).append(inlineAfter);
+
+    if (!blockNode.type.validContent(content)) {
+      return undefined;
+    }
+
+    return blockNode.copy(content);
+  }
+
+  /**
+   * Build the inline content that replaces a match inside a textblock. Code
+   * blocks take the replacement verbatim. Other textblocks parse it as
+   * markdown, and use the raw string when the result is plain text so that
+   * whitespace is kept.
+   *
+   * @param blockNode The textblock node containing the match.
+   * @param replacementText The replacement text.
+   * @returns The inline content, or undefined if the replacement is not a
+   *   single textblock.
+   */
+  private static inlineReplacementContent(
+    blockNode: Node,
+    replacementText: string
+  ): Fragment | undefined {
+    if (blockNode.type.spec.code) {
+      return replacementText
+        ? Fragment.from(schema.text(replacementText))
+        : Fragment.empty;
+    }
+
+    // Multi-block or non-textblock content falls back to block-level
+    // replacement rather than being silently truncated.
     const parsed = parser.parse(replacementText);
     const firstBlock = parsed.firstChild;
 
@@ -1096,25 +1272,15 @@ export class DocumentHelper {
       return undefined;
     }
 
-    let replacementContent: Fragment;
-
     if (
       firstBlock.content.childCount === 1 &&
       firstBlock.firstChild?.isText &&
       !firstBlock.firstChild.marks.length
     ) {
-      // Plain text replacement — use the raw string to avoid whitespace trimming
-      replacementContent = Fragment.from(schema.text(replacementText));
-    } else {
-      replacementContent = firstBlock.content;
+      return Fragment.from(schema.text(replacementText));
     }
 
-    // Splice: keep inline content before match + replacement + after match.
-    const inlineBefore = blockNode.content.cut(0, pmInlineFrom);
-    const inlineAfter = blockNode.content.cut(pmInlineTo);
-    return blockNode.copy(
-      inlineBefore.append(replacementContent).append(inlineAfter)
-    );
+    return firstBlock.content;
   }
 
   /**
@@ -1167,6 +1333,36 @@ export class DocumentHelper {
   }
 
   /**
+   * Compares the content of two documents or revisions.
+   *
+   * @param first the first document or revision to compare.
+   * @param second the second document or revision to compare.
+   * @param options.ignoreMarks mark types to ignore in the comparison.
+   * @returns true if the content is the same.
+   */
+  public static isContentEqual(
+    first: Document | Revision,
+    second: Document | Revision,
+    options?: { ignoreMarks?: string[] }
+  ) {
+    if (fastDeepEqual(first.content, second.content)) {
+      return true;
+    }
+
+    const ignoreMarks = options?.ignoreMarks;
+    if (!ignoreMarks?.length) {
+      return false;
+    }
+
+    const toNode = (model: Document | Revision) =>
+      Node.fromJSON(
+        schema,
+        ProsemirrorHelper.removeMarks(this.toProsemirror(model), ignoreMarks)
+      );
+    return toNode(first).eq(toNode(second));
+  }
+
+  /**
    * Sorts an array of documents based on their order in the collection's document structure.
    * Documents are ordered according to their position in the navigation structure, with
    * documents not found in the structure placed at the end. The result is reversed to
@@ -1197,4 +1393,10 @@ export class DocumentHelper {
       return orderA - orderB;
     });
   }
+
+  /** Prosemirror nodes memoized against the content or state they were parsed from. */
+  private static prosemirrorCache = new WeakMap<object, Node>();
+
+  /** Comment marks memoized against the document body they were parsed from. */
+  private static commentMarksCache = new WeakMap<object, CommentMark[]>();
 }

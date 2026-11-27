@@ -6,7 +6,16 @@ import {
 } from "@shared/types";
 import { Document, Revision, User, Team } from "@server/models";
 import { allow, cannot, can } from "./cancan";
-import { and, isTeamAdmin, isTeamModel, isTeamMutable, or } from "./utils";
+import {
+  and,
+  isCollectionOwner,
+  isCollectionWritable,
+  isCommentingEnabled,
+  isTeamAdmin,
+  isTeamModel,
+  isTeamMutable,
+  or,
+} from "./utils";
 
 allow(User, "createDocument", Team, (actor, document) =>
   and(
@@ -56,8 +65,7 @@ allow(User, "comment", Document, (actor, document) => {
     !!document?.isActive,
     isTeamMutable(actor),
     can(actor, "read", document),
-    // A legacy boolean `false` (team not yet migrated) means disabled.
-    commenting !== CommentingAccess.None && commenting !== false,
+    isCommentingEnabled(actor),
     or(!actor.isGuest, commenting === CommentingAccess.Everyone),
     or(!document?.collection, document?.collection?.commenting !== false)
   );
@@ -79,7 +87,7 @@ allow(User, "share", Document, (actor, document) =>
     !!document?.isActive,
     isTeamMutable(actor),
     can(actor, "read", document),
-    or(!document?.collection, can(actor, "share", document?.collection))
+    or(!document?.collection, can(actor, "shareDocument", document?.collection))
   )
 );
 
@@ -88,6 +96,7 @@ allow(User, "update", Document, (actor, document) =>
     !!document?.isActive,
     isTeamMutable(actor),
     can(actor, "read", document),
+    isCollectionWritable(actor, document?.collection),
     or(
       includesMembership(document, [
         DocumentPermission.ReadWrite,
@@ -115,37 +124,45 @@ allow(User, "manageUsers", Document, (actor, document) =>
     can(actor, "read", document),
     or(
       includesMembership(document, [DocumentPermission.Admin]),
-      isTeamAdmin(actor, document),
+      and(!document?.collection?.isPersonal, isTeamAdmin(actor, document)),
       can(actor, "update", document?.collection),
       !!document?.isDraft && actor.id === document?.createdById
     )
   )
 );
 
+// Note that read access to the source document is sufficient – the destination
+// collection is chosen separately and authorized at that point.
 allow(User, "duplicate", Document, (actor, document) =>
   and(
-    can(actor, "update", document),
+    !!document?.isActive,
+    isTeamMutable(actor),
+    can(actor, "read", document),
     or(
-      includesMembership(document, [DocumentPermission.Admin]),
-      and(isTeamAdmin(actor, document), can(actor, "read", document)),
-      can(actor, "updateDocument", document?.collection),
-      !!document?.isDraft && actor.id === document?.createdById
+      can(actor, "createDocument", actor.team),
+      // Guests and viewers are never team-level creators (see createDocument
+      // on Team above), but may duplicate documents they can update - the
+      // destination is still authorized separately in documents.duplicate.
+      can(actor, "update", document)
     )
   )
 );
 
 allow(User, "move", Document, (actor, document) =>
-  and(
-    can(actor, "update", document),
-    or(
-      includesMembership(document, [
-        DocumentPermission.ReadWrite,
-        DocumentPermission.Admin,
-      ]),
-      can(actor, "updateDocument", document?.collection),
-      and(!!document?.isDraft && actor.id === document?.createdById),
-      and(!!document?.isDraft && !document?.collection)
-    )
+  or(
+    and(
+      can(actor, "update", document),
+      or(
+        includesMembership(document, [
+          DocumentPermission.ReadWrite,
+          DocumentPermission.Admin,
+        ]),
+        can(actor, "updateDocument", document?.collection),
+        and(!!document?.isDraft && actor.id === document?.createdById),
+        and(!!document?.isDraft && !document?.collection)
+      )
+    ),
+    and(!!document?.isActive, isPersonalOwner(actor, document))
   )
 );
 
@@ -157,10 +174,12 @@ allow(User, "createChildDocument", Document, (actor, document) =>
   )
 );
 
+// Pins and insights are not shown for documents in a personal collection.
 allow(User, ["updateInsights", "pin", "unpin"], Document, (actor, document) =>
   and(
     !document?.isDraft,
     !actor.isGuest,
+    !document?.collection?.isPersonal,
     can(actor, "update", document),
     can(actor, "update", document?.collection)
   )
@@ -168,9 +187,9 @@ allow(User, ["updateInsights", "pin", "unpin"], Document, (actor, document) =>
 
 allow(User, "pinToHome", Document, (actor, document) =>
   and(
-    //
     !document?.isDraft,
     !!document?.isActive,
+    !document?.collection?.isPersonal,
     isTeamAdmin(actor, document),
     isTeamMutable(actor)
   )
@@ -184,6 +203,7 @@ allow(User, "delete", Document, (actor, document) =>
     or(
       can(actor, "unarchive", document),
       can(actor, "update", document),
+      isPersonalOwner(actor, document),
       and(!document?.collection, actor.id === document?.createdById)
     )
   )
@@ -192,6 +212,7 @@ allow(User, "delete", Document, (actor, document) =>
 allow(User, "restore", Document, (actor, document) =>
   and(
     !actor.isGuest,
+    !actor.isViewer,
     !!document?.isDeleted,
     isTeamModel(actor, document),
     or(
@@ -210,7 +231,11 @@ allow(User, "permanentDelete", Document, (actor, document) =>
     !actor.isGuest,
     !!document?.isDeleted,
     isTeamModel(actor, document),
-    isTeamAdmin(actor, document)
+    isTeamAdmin(actor, document),
+    or(
+      !document?.collection?.isPersonal,
+      isCollectionOwner(actor, document?.collection)
+    )
   )
 );
 
@@ -218,17 +243,28 @@ allow(User, "archive", Document, (actor, document) =>
   and(
     !document?.isDraft,
     !!document?.isActive,
-    can(actor, "update", document),
     or(
-      includesMembership(document, [DocumentPermission.Admin]),
-      and(isTeamAdmin(actor, document), can(actor, "read", document)),
-      can(actor, "updateDocument", document?.collection)
+      and(
+        can(actor, "update", document),
+        or(
+          includesMembership(document, [DocumentPermission.Admin]),
+          and(
+            !document?.collection?.isPersonal,
+            isTeamAdmin(actor, document),
+            can(actor, "read", document)
+          ),
+          can(actor, "updateDocument", document?.collection)
+        )
+      ),
+      isPersonalOwner(actor, document)
     )
   )
 );
 
 allow(User, "unarchive", Document, (actor, document) =>
   and(
+    !actor.isGuest,
+    !actor.isViewer,
     !document?.isDraft,
     !document?.isDeleted,
     !!document?.archivedAt,
@@ -251,6 +287,13 @@ allow(
   (document, revision) => document.id === revision?.documentId
 );
 
+allow(User, "updateDeprecatedReason", Document, (actor, document) =>
+  and(
+    isTeamMutable(actor),
+    or(can(actor, "unarchive", document), can(actor, "restore", document))
+  )
+);
+
 allow(User, "unpublish", Document, (user, document) => {
   if (
     !document ||
@@ -266,11 +309,32 @@ allow(User, "unpublish", Document, (user, document) => {
     document.collection,
     "collection is missing, did you forget to include in the query scope?"
   );
+
+  // Documents in a personal collection are already private to the owner.
+  if (document.collection.isPersonal) {
+    return false;
+  }
   if (cannot(user, "updateDocument", document.collection)) {
     return false;
   }
   return user.teamId === document.teamId;
 });
+
+/**
+ * Check if the actor owns the personal collection that the document is in. The
+ * owner can always move, archive and delete these documents, also when the
+ * collection is read-only.
+ *
+ * @param actor The actor to check.
+ * @param document The document to check.
+ * @returns True if the actor owns the personal collection of the document.
+ */
+function isPersonalOwner(actor: User, document: Document | null) {
+  return !!and(
+    isTeamMutable(actor),
+    isCollectionOwner(actor, document?.collection)
+  );
+}
 
 function includesMembership(
   document: Document | null,

@@ -1,5 +1,5 @@
 import type { InferCreationAttributes } from "sequelize";
-import { Op } from "sequelize";
+import { Op, Sequelize } from "sequelize";
 import type { UserRole } from "@shared/types";
 import InviteAcceptedEmail from "@server/emails/templates/InviteAcceptedEmail";
 import {
@@ -8,7 +8,12 @@ import {
   InviteRequiredError,
 } from "@server/errors";
 import Logger from "@server/logging/Logger";
-import { Team, User, UserAuthentication } from "@server/models";
+import {
+  AuthenticationProvider,
+  Team,
+  User,
+  UserAuthentication,
+} from "@server/models";
 import { sequelize } from "@server/storage/database";
 import type { APIContext } from "@server/types";
 import { UserFlag } from "@server/models/User";
@@ -17,6 +22,8 @@ import UploadUserAvatarTask from "@server/queues/tasks/UploadUserAvatarTask";
 type UserProvisionerResult = {
   user: User;
   isNewUser: boolean;
+  /** Whether this sign-in accepted an existing invite. */
+  isInvite: boolean;
   authentication: UserAuthentication | null;
 };
 
@@ -73,21 +80,46 @@ export default async function userProvisioner(
     authentication,
   }: Props
 ): Promise<UserProvisionerResult> {
-  const auth = authentication
-    ? await UserAuthentication.findOne({
+  // The provider being signed in with, external user identifiers are only
+  // unique within the namespace of a single provider so it must be known
+  // before an existing authentication record can be matched.
+  const provider = authentication
+    ? await AuthenticationProvider.findOne({
         where: {
-          providerId: String(authentication.providerId),
+          id: authentication.authenticationProviderId,
+          teamId,
         },
-        include: [
-          {
-            model: User,
-            as: "user",
-            where: { teamId },
-            required: true,
-          },
-        ],
       })
     : undefined;
+
+  if (authentication && !provider) {
+    throw InvalidAuthenticationError();
+  }
+
+  const auth =
+    authentication && provider
+      ? await UserAuthentication.findOne({
+          where: {
+            providerId: String(authentication.providerId),
+          },
+          include: [
+            {
+              model: User,
+              as: "user",
+              where: { teamId },
+              required: true,
+            },
+            {
+              // Restrict matching to the same type of provider, an identifier
+              // from one provider must never match a record from another.
+              model: AuthenticationProvider,
+              as: "authenticationProvider",
+              where: { name: provider.name },
+              required: true,
+            },
+          ],
+        })
+      : undefined;
 
   // Someone has signed in with this authentication before, we just
   // want to update the details instead of creating a new record
@@ -120,13 +152,17 @@ export default async function userProvisioner(
           avatarUrl,
         });
       }
-      await user.update({ email });
+      // Overwrite the stored email when the provider verified it
+      if (emailVerified === true) {
+        await user.update({ email });
+      }
       await auth.update(rest);
 
       return {
         user,
         authentication: auth,
         isNewUser: false,
+        isInvite: false,
       };
     }
 
@@ -141,9 +177,12 @@ export default async function userProvisioner(
   const existingUser = await User.scope(["withTeam"]).findOne({
     where: {
       // Email from auth providers may be capitalized
-      email: {
-        [Op.iLike]: email,
-      },
+      [Op.and]: [
+        Sequelize.where(
+          Sequelize.fn("lower", Sequelize.col("email")),
+          email.toLowerCase()
+        ),
+      ],
       teamId,
     },
   });
@@ -222,6 +261,7 @@ export default async function userProvisioner(
       user: existingUser,
       authentication: userAuth,
       isNewUser: isInvite,
+      isInvite,
     };
   } else if (!authentication && !team?.allowedDomains.length) {
     // There's no existing invite or user that matches the external auth email
@@ -277,6 +317,7 @@ export default async function userProvisioner(
       user,
       authentication: user.authentications[0],
       isNewUser: true,
+      isInvite: false,
     };
   } catch (err) {
     await transaction.rollback();

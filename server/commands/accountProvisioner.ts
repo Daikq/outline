@@ -1,16 +1,15 @@
 import path from "node:path";
 import { readFile } from "fs-extra";
 import invariant from "invariant";
-import { toError, errToString } from "@shared/utils/error";
+import { errToString, errToId } from "@shared/utils/error";
 import { CollectionPermission, UserRole } from "@shared/types";
 import env from "@server/env";
 import {
   InvalidAuthenticationError,
   AuthenticationProviderDisabledError,
 } from "@server/errors";
-import Logger from "@server/logging/Logger";
 import { traceFunction } from "@server/logging/tracing";
-import type { User } from "@server/models";
+import type { User, UserAuthentication } from "@server/models";
 import {
   AuthenticationProvider,
   Collection,
@@ -21,8 +20,7 @@ import {
 import AuthenticationHelper from "@server/models/helpers/AuthenticationHelper";
 import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
 import { sequelize } from "@server/storage/database";
-import { PluginManager } from "@server/utils/PluginManager";
-import groupsSyncer from "./groupsSyncer";
+import SyncUserGroupsTask from "@server/queues/tasks/SyncUserGroupsTask";
 import teamProvisioner from "./teamProvisioner";
 import userProvisioner from "./userProvisioner";
 import type { APIContext } from "@server/types";
@@ -86,6 +84,8 @@ export type AccountProvisionerResult = {
   team: Team;
   isNewTeam: boolean;
   isNewUser: boolean;
+  /** The stored authentication for this sign-in, if one was saved. */
+  authentication?: UserAuthentication;
 };
 
 async function accountProvisioner(
@@ -138,9 +138,8 @@ async function accountProvisioner(
     // The account could not be provisioned for the provided teamId
     // check to see if we can try authentication using email matching only
     if (
-      err instanceof Error &&
-      "id" in err &&
-      err.id === "invalid_authentication"
+      errToId(err) === "invalid_authentication" &&
+      AuthenticationHelper.allowsEmailMatch(authenticationProviderParams.name)
     ) {
       const authProvider = await AuthenticationProvider.findOne({
         where: {
@@ -168,7 +167,7 @@ async function accountProvisioner(
     }
 
     if (!result) {
-      if (err instanceof Error && "id" in err && err.id) {
+      if (errToId(err)) {
         throw err;
       } else {
         throw InvalidAuthenticationError(errToString(err));
@@ -204,13 +203,20 @@ async function accountProvisioner(
             : undefined,
         },
   });
-  const { isNewUser, user } = result;
+  const { isNewUser, isInvite, user } = result;
 
-  if (isNewUser && user.isInvited) {
-    await Event.createFromContext(ctx, {
-      name: "users.invite_accepted",
-      userId: user.id,
-    });
+  if (isInvite) {
+    // The browser may have a session for another user, which must not be used.
+    await Event.create(
+      {
+        name: "users.invite_accepted",
+        userId: user.id,
+        actorId: user.id,
+        teamId: user.teamId,
+        ip: ctx.context.ip,
+      },
+      { transaction: ctx.state.transaction }
+    );
   }
 
   if (isNewUser || isNewTeam) {
@@ -223,6 +229,7 @@ async function accountProvisioner(
       const count = await Collection.count({
         where: {
           teamId: team.id,
+          ownerId: null,
         },
       });
       provision = count === 0;
@@ -234,44 +241,14 @@ async function accountProvisioner(
   }
 
   // Sync group memberships from the authentication provider if enabled
-  if (authenticationParams.accessToken) {
-    const settings = authenticationProvider.settings;
-
-    if (settings?.groupSyncEnabled) {
-      const syncProvider = PluginManager.getGroupSyncProvider(
-        authenticationProviderParams.name
-      );
-
-      if (syncProvider) {
-        try {
-          const externalGroups = await syncProvider.fetchUserGroups(
-            authenticationParams.accessToken,
-            settings
-          );
-
-          await sequelize.transaction(async (transaction) => {
-            const groupSyncCtx = createContext({
-              user,
-              ip: ctx.context?.ip,
-              transaction,
-            });
-
-            await groupsSyncer(groupSyncCtx, {
-              user,
-              team,
-              authenticationProvider,
-              externalGroups,
-            });
-          });
-        } catch (err) {
-          // Group sync failure should never block login
-          Logger.error("Group sync failed during login", toError(err), {
-            userId: user.id,
-            provider: authenticationProviderParams.name,
-          });
-        }
-      }
-    }
+  if (
+    result.authentication &&
+    authenticationParams.accessToken &&
+    authenticationProvider.settings?.groupSyncEnabled
+  ) {
+    await new SyncUserGroupsTask().schedule({
+      userAuthenticationId: result.authentication.id,
+    });
   }
 
   return {
@@ -279,19 +256,30 @@ async function accountProvisioner(
     team,
     isNewUser,
     isNewTeam,
+    authentication: result.authentication ?? undefined,
   };
 }
 
-async function provisionFirstCollection(
+/**
+ * Creates the default "Welcome" collection and onboarding documents for a
+ * newly created team.
+ *
+ * @param ctx the request context.
+ * @param team the team to provision the collection for.
+ * @param user the user that will be recorded as the creator.
+ * @returns a promise that resolves when the collection has been created.
+ */
+export async function provisionFirstCollection(
   ctx: APIContext,
   team: Team,
   user: User
 ) {
   await sequelize.transaction(async (transaction) => {
     const context = createContext({
-      ...ctx,
-      transaction,
       user,
+      authType: ctx.context.auth?.type,
+      ip: ctx.context.ip,
+      transaction,
     });
 
     const collection = await Collection.createWithCtx(context, {

@@ -25,6 +25,10 @@ export const languageOptions: LanguageOption[] = [
     value: "cs_CZ",
   },
   {
+    label: "Dansk (Danish)",
+    value: "da_DK",
+  },
+  {
     label: "Nederlands (Dutch, Netherlands)",
     value: "nl_NL",
   },
@@ -45,12 +49,20 @@ export const languageOptions: LanguageOption[] = [
     value: "de_DE",
   },
   {
+    label: "Ελληνικά (Greek)",
+    value: "el_GR",
+  },
+  {
     label: "עברית (Hebrew)",
     value: "he_IL",
   },
   {
     label: "Magyar (Hungarian)",
     value: "hu_HU",
+  },
+  {
+    label: "Bahasa Indonesia (Indonesian)",
+    value: "id_ID",
   },
   {
     label: "Italiano (Italian)",

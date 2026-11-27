@@ -17,7 +17,7 @@ import useStores from "~/hooks/useStores";
 import Icon from "./Icon";
 import Flex from "~/components/Flex";
 import styled from "styled-components";
-import { disconnectIntegrationFactory } from "~/actions/definitions/integrations";
+import { disconnectIntegrationActionFactory } from "~/actions/definitions/integrations";
 
 type FormData = {
   url: string;
@@ -89,7 +89,7 @@ function DiagramsNet() {
           label={t("Installation URL")}
           name="url"
           description={t(
-            "The URL of your Diagrams.net installation. Leave empty to use the cloud hosted app.diagrams.net"
+            "The URL of your Diagrams.net installation. Leave empty to use the cloud-hosted app.diagrams.net"
           )}
           border={false}
         >
@@ -110,7 +110,7 @@ function DiagramsNet() {
           </StyledSubmit>
 
           <Button
-            action={disconnectIntegrationFactory(integration)}
+            action={disconnectIntegrationActionFactory(integration)}
             disabled={formState.isSubmitting}
             neutral
             hideIcon

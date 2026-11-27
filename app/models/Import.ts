@@ -10,6 +10,11 @@ import Relation from "./decorators/Relation";
 class Import extends Model {
   static modelName = "Import";
 
+  constructor(fields: Record<string, unknown>, store: ImportsStore) {
+    super(fields, store);
+    this.initialize(fields);
+  }
+
   store: ImportsStore;
 
   /** The name of the import. */
@@ -29,6 +34,12 @@ class Import extends Model {
   /** The count of documents created in the import. */
   @observable
   documentCount: number;
+
+  /** The existing collection to import into, if any. */
+  collectionId: string | null;
+
+  /** The existing document to import under, if any. */
+  documentId: string | null;
 
   /** The user who created the import. */
   @Relation(() => User, {})

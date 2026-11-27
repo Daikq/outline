@@ -12,13 +12,21 @@ import {
 } from "~/actions";
 import type { ActionContext, ExternalLinkAction } from "~/types";
 import Desktop from "~/utils/Desktop";
+import { dialogActionFactory } from "./common";
 import { TeamSection } from "../sections";
 
+/**
+ * Builds workspace links, indicating which workspaces require login.
+ *
+ * @param context the stores containing available workspaces.
+ * @returns the workspace switching actions.
+ */
 export const switchTeamsList = ({ stores }: { stores: RootStore }) =>
   stores.auth.availableTeams?.map<ExternalLinkAction>((session) =>
     createExternalLinkAction({
       id: `switch-${session.id}`,
       name: session.name,
+      badge: ({ t }) => (session.isSignedIn ? undefined : t("Logged out")),
       analyticsName: "Switch workspace",
       section: TeamSection,
       keywords: "change switch workspace organization team",
@@ -74,22 +82,16 @@ export const createTeam = createAction({
   },
 });
 
-export const desktopLoginTeam = createAction({
-  name: ({ t }) => t("Login to workspace"),
+export const desktopLoginTeam = dialogActionFactory({
   analyticsName: "Login to workspace",
-  keywords: "change switch workspace organization team",
   section: TeamSection,
+  name: (t) => t("Log in to workspace"),
+  title: (t) => t("Log in to workspace"),
+  content: () => <LoginDialog />,
   icon: <ArrowIcon />,
+  keywords: "change switch workspace organization team",
+  stopEvent: true,
   visible: () => Desktop.isElectron(),
-  perform: ({ t, event, stores }) => {
-    event?.preventDefault();
-    event?.stopPropagation();
-
-    stores.dialogs.openModal({
-      title: t("Login to workspace"),
-      content: <LoginDialog />,
-    });
-  },
 });
 
 const StyledTeamLogo = styled(TeamLogo)`

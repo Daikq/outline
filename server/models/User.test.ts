@@ -229,6 +229,22 @@ describe("user model", () => {
       expect(response[0]).toEqual(collection.id);
     });
 
+    it("should not return a cached response after a role change", async () => {
+      const team = await buildTeam();
+      const user = await buildGuestUser({
+        teamId: team.id,
+      });
+      const collection = await buildCollection({
+        teamId: team.id,
+        permission: CollectionPermission.ReadWrite,
+      });
+      expect(await user.collectionIds()).toEqual([]);
+
+      await user.update({ role: UserRole.Member });
+
+      expect(await user.collectionIds()).toEqual([collection.id]);
+    });
+
     it("should not return private collections", async () => {
       const team = await buildTeam();
       const user = await buildUser({
@@ -260,6 +276,36 @@ describe("user model", () => {
       const response = await user.collectionIds();
       expect(response.length).toEqual(1);
       expect(response[0]).toEqual(collection.id);
+    });
+
+    it("should not return a cached response after a membership change", async () => {
+      const team = await buildTeam();
+      const user = await buildUser({
+        teamId: team.id,
+      });
+      const collection = await buildCollection({
+        teamId: team.id,
+        permission: null,
+      });
+      expect(await user.collectionIds()).toEqual([]);
+
+      const membership = await sequelize.transaction((transaction) =>
+        UserMembership.create(
+          {
+            createdById: user.id,
+            collectionId: collection.id,
+            userId: user.id,
+            permission: CollectionPermission.Read,
+          },
+          { transaction }
+        )
+      );
+      expect(await user.collectionIds()).toEqual([collection.id]);
+
+      await sequelize.transaction((transaction) =>
+        membership.destroy({ transaction })
+      );
+      expect(await user.collectionIds()).toEqual([]);
     });
   });
 
